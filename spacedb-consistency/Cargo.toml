@@ -1,6 +1,6 @@
 [package]
 name = "spacedb-consistency"
-version = "0.7.5"
+version = "0.7.6"
 edition = "2021"
 rust-version = "1.95"
 readme = "README.md"
@@ -20,4 +20,10 @@ crate-type = ["rlib"]
 
 [dependencies]
 # Causal+ reads use the convergent document's state-vector frontier + lag.
-spacedb-crdt = { workspace = true }
+spacedb-crdt = { path = "../spacedb-crdt", version = "0.7.6", default-features = false }
+
+[features]
+# ON by default (SIMD BLAKE3 in spacedb-store). `default-features = false` gives
+# a tree with no `cc`; hashes are identical.
+default = ["blake3-simd"]
+blake3-simd = ["spacedb-crdt/blake3-simd"]

@@ -20,15 +20,15 @@ members = [
 ]
 
 [workspace.dependencies]
-spacedb-store = { path = "spacedb-store", version = "0.7.5" }
-spacedb-crdt = { path = "spacedb-crdt", version = "0.7.5" }
-spacedb-replica = { path = "spacedb-replica", version = "0.7.5" }
-spacedb-durability = { path = "spacedb-durability", version = "0.7.5" }
-spacedb-access = { path = "spacedb-access", version = "0.7.5" }
-spacedb-query = { path = "spacedb-query", version = "0.7.5" }
-spacedb-vector = { path = "spacedb-vector", version = "0.7.5" }
-spacedb-consistency = { path = "spacedb-consistency", version = "0.7.5" }
-spacedb-meter = { path = "spacedb-meter", version = "0.7.5" }
-spacedb-sdk = { path = "spacedb-sdk", version = "0.7.5" }
-spacedb-console = { path = "spacedb-console", version = "0.7.5" }
-spacedb-sim = { path = "spacedb-sim", version = "0.7.5" }
+spacedb-store = { path = "spacedb-store", version = "0.7.6" }
+spacedb-crdt = { path = "spacedb-crdt", version = "0.7.6" }
+spacedb-replica = { path = "spacedb-replica", version = "0.7.6" }
+spacedb-durability = { path = "spacedb-durability", version = "0.7.6" }
+spacedb-access = { path = "spacedb-access", version = "0.7.6" }
+spacedb-query = { path = "spacedb-query", version = "0.7.6" }
+spacedb-vector = { path = "spacedb-vector", version = "0.7.6" }
+spacedb-consistency = { path = "spacedb-consistency", version = "0.7.6" }
+spacedb-meter = { path = "spacedb-meter", version = "0.7.6" }
+spacedb-sdk = { path = "spacedb-sdk", version = "0.7.6" }
+spacedb-console = { path = "spacedb-console", version = "0.7.6" }
+spacedb-sim = { path = "spacedb-sim", version = "0.7.6" }

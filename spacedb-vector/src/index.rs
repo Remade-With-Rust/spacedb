@@ -167,10 +167,39 @@ impl VectorIndex {
         true
     }
 
+    /// Remove every entry whose id `remove` returns true for (a bulk delete,
+    /// e.g. by an id prefix). Returns how many were removed. Order-preserving,
+    /// like [`remove`](Self::remove), in one pass however many go.
+    pub fn remove_where(&mut self, remove: impl Fn(&str) -> bool) -> usize {
+        let before = self.entries.len();
+        self.entries.retain(|e| !remove(&e.id));
+        let removed = before - self.entries.len();
+        if removed > 0 {
+            self.positions.clear();
+            for (at, e) in self.entries.iter().enumerate() {
+                self.positions.insert(e.id.clone(), at);
+            }
+        }
+        removed
+    }
+
     /// Return the top-`k` entries nearest to `query`, highest score first. Ties
     /// break by id for deterministic (corroboratable) results. Errors on a
     /// dimension mismatch.
     pub fn search(&self, query: &[f32], k: usize) -> VectorResult<Vec<Match>> {
+        self.search_where(query, k, |_| true)
+    }
+
+    /// [`search`](Self::search) over only the entries whose id `keep` returns
+    /// true for: entries that fail it are never scored, so the top `k` are the
+    /// top `k` of the filtered set (no recall lost to filtering afterwards).
+    /// Ranking, tie-breaking and truncation are exactly `search`'s.
+    pub fn search_where(
+        &self,
+        query: &[f32],
+        k: usize,
+        keep: impl Fn(&str) -> bool,
+    ) -> VectorResult<Vec<Match>> {
         if query.len() != self.dim {
             return Err(VectorError::DimMismatch {
                 expected: self.dim,
@@ -183,6 +212,7 @@ impl VectorIndex {
             .entries
             .iter()
             .enumerate()
+            .filter(|(_, e)| keep(&e.id))
             .map(|(at, e)| (self.metric.score(query, query_norm, e), at))
             .collect();
         let rank = |a: &(f32, usize), b: &(f32, usize)| {

@@ -1,6 +1,6 @@
 [package]
 name = "spacedb-crdt"
-version = "0.7.5"
+version = "0.7.6"
 edition = "2021"
 rust-version = "1.95"
 readme = "README.md"
@@ -32,7 +32,9 @@ serde_json = "1"
 # SpaceDB's L0 storage primitive — persists CRDT document state, encrypted, into
 # the engine. Both are SpaceDB (open-core) crates; the no-mata-deps rule still
 # holds (spacedb-crdt -> spacedb-store, never a mata-* crate).
-spacedb-store = { workspace = true }
+# Default features off so a dependent can build with no C toolchain: the
+# `blake3-simd` feature below forwards spacedb-store's (on by default).
+spacedb-store = { path = "../spacedb-store", version = "0.7.6", default-features = false }
 
 # Typed errors.
 thiserror = "1"
@@ -42,6 +44,12 @@ thiserror = "1"
 # rustflag the consuming build sets — this workspace's .cargo/config.toml does).
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 getrandom = { version = "0.3", features = ["wasm_js"] }
+
+[features]
+# ON by default: spacedb-store hashes large values with the SIMD `blake3` crate.
+# `default-features = false` gives a tree with no `cc` (identical hashes).
+default = ["blake3-simd"]
+blake3-simd = ["spacedb-store/blake3-simd"]
 
 [dev-dependencies]
 # Pins yrs client ids in the `ir_*` instruction-count drivers (examples only).

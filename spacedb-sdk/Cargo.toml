@@ -1,6 +1,6 @@
 [package]
 name = "spacedb-sdk"
-version = "0.7.5"
+version = "0.7.6"
 edition = "2021"
 rust-version = "1.95"
 readme = "README.md"
@@ -22,9 +22,9 @@ crate-type = ["rlib"]
 # Optional so `default-features = false` genuinely removes it from the graph,
 # not merely from a cfg.
 rusty_alloc-api = { version = "2.6", optional = true }
-spacedb-crdt = { workspace = true }
+spacedb-crdt = { path = "../spacedb-crdt", version = "0.7.6", default-features = false }
 spacedb-access = { workspace = true }
-spacedb-consistency = { workspace = true }
+spacedb-consistency = { path = "../spacedb-consistency", version = "0.7.6", default-features = false }
 spacedb-meter = { workspace = true }
 thiserror = "1"
 
@@ -32,7 +32,10 @@ thiserror = "1"
 # ON by default, deliberately: SpaceDB replicas routinely run on machines their
 # operator does not control, so an unconfigured node should be the hardened one.
 # `default-features = false` is the developer-initiated override.
-default = ["rusty-alloc"]
+default = ["rusty-alloc", "blake3-simd"]
+# SIMD BLAKE3 for spacedb-store's large values (the `blake3` crate, whose build
+# script needs `cc`). Off, the tree has no C toolchain; hashes are identical.
+blake3-simd = ["spacedb-crdt/blake3-simd", "spacedb-consistency/blake3-simd"]
 rusty-alloc = ["dep:rusty_alloc-api"]
 # Guard pages + encrypted free lists. ~4-7% instructions (measured); worth it
 # for a node exposed to untrusted input.

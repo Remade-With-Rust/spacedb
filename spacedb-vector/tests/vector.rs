@@ -175,3 +175,71 @@ fn top_k_matches_a_full_sort_including_ties() {
         assert!(idx.search(&query, 59).unwrap().iter().all(|m| m.id != "e001"));
     }
 }
+
+/// A small deterministic corpus: ids "a/0".."c/39", vectors from an xorshift.
+fn corpus(metric: Metric) -> VectorIndex {
+    let mut seed = 0x2545_F491_4F6C_DD1Du64;
+    let mut idx = VectorIndex::new(8, metric);
+    for group in ["a", "b", "c"] {
+        for i in 0..40 {
+            let v: Vec<f32> = (0..8)
+                .map(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    (seed % 2001) as f32 / 1000.0 - 1.0
+                })
+                .collect();
+            idx.insert(format!("{group}/{i}"), v).unwrap();
+        }
+    }
+    idx
+}
+
+#[test]
+fn search_where_equals_a_full_search_filtered_afterwards() {
+    for metric in [Metric::Cosine, Metric::Dot, Metric::Euclidean] {
+        let idx = corpus(metric);
+        let q = [0.3, -0.2, 0.9, 0.1, -0.5, 0.4, 0.0, 0.7];
+        let keep = |id: &str| id.starts_with("b/");
+        let full = idx.search(&q, idx.len()).unwrap();
+        for k in [0, 1, 5, 39, 40, 41, 200] {
+            let want: Vec<Match> = full.iter().filter(|m| keep(&m.id)).take(k).cloned().collect();
+            assert_eq!(idx.search_where(&q, k, keep).unwrap(), want, "{metric:?} k={k}");
+        }
+        // Keeping everything is exactly `search`.
+        assert_eq!(idx.search_where(&q, 7, |_| true).unwrap(), idx.search(&q, 7).unwrap());
+        // Keeping nothing returns nothing.
+        assert!(idx.search_where(&q, 7, |_| false).unwrap().is_empty());
+    }
+}
+
+#[test]
+fn search_where_still_rejects_a_dimension_mismatch() {
+    let idx = corpus(Metric::Cosine);
+    assert!(matches!(
+        idx.search_where(&[1.0, 2.0], 3, |_| true),
+        Err(VectorError::DimMismatch { expected: 8, got: 2 })
+    ));
+}
+
+#[test]
+fn remove_where_drops_matching_ids_and_keeps_lookups_right() {
+    let mut idx = corpus(Metric::Cosine);
+    let q = [0.3, -0.2, 0.9, 0.1, -0.5, 0.4, 0.0, 0.7];
+    let want: Vec<Match> = idx
+        .search(&q, idx.len())
+        .unwrap()
+        .into_iter()
+        .filter(|m| !m.id.starts_with("a/"))
+        .collect();
+    assert_eq!(idx.remove_where(|id| id.starts_with("a/")), 40);
+    assert_eq!(idx.len(), 80);
+    assert_eq!(idx.search(&q, idx.len()).unwrap(), want);
+    // Positions were rebuilt: single removes and re-inserts still find the right entry.
+    assert!(idx.remove("c/39"));
+    assert!(!idx.remove("a/0"));
+    idx.insert("b/0", vec![0.0; 8]).unwrap();
+    assert_eq!(idx.len(), 79);
+    assert_eq!(idx.remove_where(|_| false), 0);
+}

@@ -1,6 +1,6 @@
 [package]
 name = "spacedb-replica"
-version = "0.7.5"
+version = "0.7.6"
 edition = "2021"
 rust-version = "1.95"
 readme = "README.md"
@@ -20,10 +20,16 @@ crate-type = ["rlib"]
 
 [dependencies]
 # The convergent document + its sync primitives (state vector / delta / merge).
-spacedb-crdt = { workspace = true }
+spacedb-crdt = { path = "../spacedb-crdt", version = "0.7.6", default-features = false }
 
 # Typed errors.
 thiserror = "1"
+
+[features]
+# ON by default (SIMD BLAKE3 in spacedb-store). `default-features = false` gives
+# a tree with no `cc`; hashes are identical.
+default = ["blake3-simd"]
+blake3-simd = ["spacedb-crdt/blake3-simd"]
 
 [dev-dependencies]
 # Pins yrs client ids in the `ir_*` instruction-count drivers (examples only).

@@ -28,3 +28,19 @@ pub fn retrieve(
     }
     index.search(query, k)
 }
+
+/// [`retrieve`] over only the entries whose id `keep` returns true for (see
+/// [`VectorIndex::search_where`]). The same gate: a denied caller gets
+/// [`VectorError::Denied`] and `keep` is never called.
+pub fn retrieve_where(
+    index: &VectorIndex,
+    query: &[f32],
+    k: usize,
+    keep: impl Fn(&str) -> bool,
+    authorization: &Decision,
+) -> VectorResult<Vec<Match>> {
+    if !authorization.is_allowed() {
+        return Err(VectorError::Denied);
+    }
+    index.search_where(query, k, keep)
+}

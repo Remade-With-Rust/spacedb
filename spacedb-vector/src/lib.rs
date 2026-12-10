@@ -19,7 +19,7 @@ mod index;
 pub use index::{Match, Metric, VectorIndex};
 
 mod retrieve;
-pub use retrieve::retrieve;
+pub use retrieve::{retrieve, retrieve_where};
 
 /// Compiles the README's examples as doctests, so the documented API can never
 /// drift from the real one. Not part of the public API, and not rendered into
