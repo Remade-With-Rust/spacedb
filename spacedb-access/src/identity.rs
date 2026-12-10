@@ -149,27 +149,27 @@ fn verified() -> &'static Mutex<VerifiedSet> {
 /// The cache identity of one verification: the key, the message's BLAKE3 and
 /// the signature, each length-prefixed so no two triples share an encoding.
 pub(crate) fn verification_id(public_sec1: &[u8], message_digest: &[u8; 32], sig_der: &[u8]) -> [u8; 32] {
-    let mut h = blake3::Hasher::new();
+    let mut h = crate::blake3_portable::Hasher::new();
     h.update(&(public_sec1.len() as u64).to_le_bytes());
     h.update(public_sec1);
     h.update(message_digest);
     h.update(&(sig_der.len() as u64).to_le_bytes());
     h.update(sig_der);
-    *h.finalize().as_bytes()
+    h.finalize()
 }
 
 /// The cache identity of a verification keyed by the message itself: the key,
 /// the message and the signature, each length-prefixed. One hash where
 /// [`verification_id`] needs the message hashed first.
 pub(crate) fn message_verification_id(public_sec1: &[u8], message: &[u8], sig_der: &[u8]) -> [u8; 32] {
-    let mut h = blake3::Hasher::new();
+    let mut h = crate::blake3_portable::Hasher::new();
     h.update(&(public_sec1.len() as u64).to_le_bytes());
     h.update(public_sec1);
     h.update(&(message.len() as u64).to_le_bytes());
     h.update(message);
     h.update(&(sig_der.len() as u64).to_le_bytes());
     h.update(sig_der);
-    *h.finalize().as_bytes()
+    h.finalize()
 }
 
 pub(crate) fn already_verified(id: &[u8; 32]) -> bool {

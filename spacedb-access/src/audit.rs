@@ -118,7 +118,7 @@ impl postcard::ser_flavors::Flavor for AppendVec {
 }
 
 fn hash(bytes: &[u8]) -> [u8; 32] {
-    *blake3::hash(bytes).as_bytes()
+    crate::blake3_portable::hash(bytes)
 }
 
 /// A node's append-only access log.

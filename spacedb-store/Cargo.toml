@@ -1,6 +1,6 @@
 [package]
 name = "spacedb-store"
-version = "0.7.4"
+version = "0.7.5"
 edition = "2021"
 rust-version = "1.95"
 readme = "README.md"
@@ -46,8 +46,11 @@ zeroize = { version = "1.7", features = ["derive"] }
 
 # Content-addressing for large-value externalization (S3): values over the
 # threshold are hashed and handed to L2 rather than bloating the B-tree. BLAKE3 is
-# MATA's content-address hash (ADR 0006 / MATA Network) — pure Rust, MIT/Apache.
-blake3 = "1"
+# MATA's content-address hash (ADR 0006 / MATA Network). The `blake3` crate is the
+# SIMD path; it always declares `cc` as a build dependency, so it sits behind the
+# `blake3-simd` feature. Without it, src/blake3_portable.rs gives byte-identical
+# hashes with no build script.
+blake3 = { version = "1", optional = true }
 
 # Typed errors.
 thiserror = "1"
@@ -72,7 +75,18 @@ self_cell = "1"
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 getrandom = { version = "0.2", features = ["js"] }
 
+[features]
+# ON by default: the SIMD hash is faster on large values. Turn it off
+# (`default-features = false`) for a build with no C toolchain anywhere in the
+# tree; content hashes are identical either way.
+default = ["blake3-simd"]
+blake3-simd = ["dep:blake3"]
+
 [dev-dependencies]
+# Checks the portable BLAKE3 against the reference crate (tests only; dev
+# dependencies are not part of a dependent's build).
+blake3 = "1"
+
 # Property tests for the codec laws (round-trip + order-preservation) and the
 # cross-engine equivalence suite.
 proptest = "1"

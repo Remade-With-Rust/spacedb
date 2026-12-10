@@ -1,6 +1,6 @@
 [package]
 name = "spacedb-access"
-version = "0.7.4"
+version = "0.7.5"
 edition = "2021"
 rust-version = "1.95"
 readme = "README.md"
@@ -32,8 +32,14 @@ getrandom = "0.3"
 serde = { version = "1", features = ["derive"] }
 postcard = { version = "1", features = ["use-std"] }
 
-# Content-addressing + hash-chaining the audit log (MATA's content-address hash).
-blake3 = "1"
+# Content-addressing + hash-chaining the audit log (MATA's content-address hash)
+# use src/blake3_portable.rs, not the `blake3` crate: that crate always declares
+# `cc` as a build dependency, and these inputs are small enough that SIMD does not
+# matter. The hashes are byte-identical.
 
 # Typed errors.
 thiserror = "1"
+
+[dev-dependencies]
+# Checks the portable BLAKE3 against the reference crate (tests only).
+blake3 = "1"

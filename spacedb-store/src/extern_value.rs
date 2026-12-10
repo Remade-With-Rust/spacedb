@@ -41,7 +41,14 @@ pub enum ValuePlacement {
 /// The BLAKE3 content hash of `bytes` — the content address used to externalize
 /// and later resolve a large value.
 pub fn content_hash(bytes: &[u8]) -> [u8; 32] {
-    *blake3::hash(bytes).as_bytes()
+    #[cfg(feature = "blake3-simd")]
+    {
+        *blake3::hash(bytes).as_bytes()
+    }
+    #[cfg(not(feature = "blake3-simd"))]
+    {
+        crate::blake3_portable::hash(bytes)
+    }
 }
 
 /// True if a value of this size should be externalized rather than stored inline.

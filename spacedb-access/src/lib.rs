@@ -16,6 +16,7 @@
 //! `KeyDirectory` seam; MATA resolves `did:mata` via IAMHUMAN, a self-hoster uses
 //! [`MemKeyDirectory`]. ES256 matches mID, so MATA's real mIDs verify identically.
 
+mod blake3_portable;
 mod error;
 pub use error::{AccessError, AccessResult};
 

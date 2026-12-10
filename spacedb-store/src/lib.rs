@@ -30,6 +30,10 @@
 //! boundary in S2 — which MATA implements in its proprietary hosted product. The
 //! dependency arrow is MATA → SpaceDB, never the reverse.
 
+// The portable BLAKE3 is always compiled so its tests run in every feature set;
+// without `blake3-simd` it is the content hash.
+#[cfg_attr(feature = "blake3-simd", allow(dead_code))]
+mod blake3_portable;
 mod error;
 pub use error::{StoreError, StoreResult};
 
