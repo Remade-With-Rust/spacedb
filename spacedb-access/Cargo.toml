@@ -30,7 +30,7 @@ getrandom = "0.3"
 # Capability / signature (de)serialization; postcard gives the deterministic
 # canonical bytes the issuer signs over.
 serde = { version = "1", features = ["derive"] }
-postcard = { version = "1", features = ["use-std"] }
+postcard = { version = "1", default-features = false, features = ["use-std"] }
 
 # Content-addressing + hash-chaining the audit log (MATA's content-address hash)
 # use src/blake3_portable.rs, not the `blake3` crate: that crate always declares
