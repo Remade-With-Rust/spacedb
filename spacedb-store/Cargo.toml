@@ -32,7 +32,7 @@ path = "src/bin/crash_helper.rs"
 # Compact, deterministic value codec. Determinism matters: encoded values feed
 # content-addressing (L2) and corroboration (L4) in later milestones, so the same
 # value must always serialize to the same bytes. `use-std` pulls in `to_allocvec`.
-postcard = { version = "1", features = ["use-std"] }
+postcard = { version = "1", default-features = false, features = ["use-std"] }
 
 # Derive support for caller-defined value types and our own on-wire structs.
 serde = { version = "1", features = ["derive"] }
