@@ -73,15 +73,20 @@ impl RedbReadTx {
         f: impl FnOnce(&ReadOnlyTable<&'static [u8], &'static [u8]>) -> StoreResult<R>,
     ) -> StoreResult<R> {
         let mut tables = lock(&self.tables);
-        if !tables.contains_key(table) {
-            let opened = match self.txn.open_table(table_def(table)) {
-                Ok(t) => Some(t),
-                Err(TableError::TableDoesNotExist(_)) => None,
-                Err(e) => return Err(StoreError::engine(e)),
+        // One hash of the name on a hit (it used to be `contains_key` and then
+        // `get`, two); a miss opens the table and records it.
+        if let Some(opened) = tables.get(table) {
+            return match opened {
+                Some(t) => f(t),
+                None => Ok(default),
             };
-            tables.insert(table.to_string(), opened);
         }
-        match tables.get(table).and_then(|t| t.as_ref()) {
+        let opened = match self.txn.open_table(table_def(table)) {
+            Ok(t) => Some(t),
+            Err(TableError::TableDoesNotExist(_)) => None,
+            Err(e) => return Err(StoreError::engine(e)),
+        };
+        match &*tables.entry(table.to_string()).or_insert(opened) {
             Some(t) => f(t),
             None => Ok(default),
         }
@@ -171,11 +176,13 @@ impl RedbWriteTx {
     ) -> StoreResult<R> {
         self.cell.with_dependent(|txn, tables| {
             let mut tables = lock(tables);
-            if !tables.contains_key(table) {
-                let opened = txn.open_table(table_def(table)).map_err(StoreError::engine)?;
-                tables.insert(table.to_string(), opened);
+            // One hash of the name on a hit (it used to be `contains_key` and
+            // then `get_mut`, two).
+            if let Some(t) = tables.get_mut(table) {
+                return f(t);
             }
-            f(tables.get_mut(table).expect("present or just inserted"))
+            let opened = txn.open_table(table_def(table)).map_err(StoreError::engine)?;
+            f(tables.entry(table.to_string()).or_insert(opened))
         })
     }
 }

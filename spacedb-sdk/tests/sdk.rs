@@ -231,3 +231,135 @@ fn two_replicas_converge_through_offline_sync() {
     let (value, _) = b.read_register(&mut sb, "profile", "display_name").unwrap();
     assert_eq!(value, Some("Grace".to_string()));
 }
+
+/// A collection's schema and document live under one name. A document that
+/// exists before its schema (watched or imported into first), a schema that is
+/// defined again, and a name never defined behave as the separate schema and
+/// document maps did: no schema is UnknownCollection whatever document is
+/// there, and a definition never replaces a document.
+#[test]
+fn schemas_and_documents_meet_in_any_order() {
+    let owner = Identity::generate("did:mata:owner").unwrap();
+    let agent = Did::from("did:agent:assistant");
+
+    // A replica with writes to hand over.
+    let (mut a, a_owner, a_agent) = setup();
+    let mut sa = a.session(grant(&a_owner, &a_agent, Ops::WRITE, 1_000_000));
+    a.append_text(&mut sa, "profile", "bio", "from a").unwrap();
+    a.increment(&mut sa, "profile", "visits", 4).unwrap();
+
+    // B has no schema yet: a watcher and an import make the document first.
+    let mut b = Database::open(Identity::generate("did:mata:home-2").unwrap());
+    b.register_identity(&owner).unwrap();
+    b.set_clock(NOW);
+    let watcher = b.watch("profile");
+    let _ = watcher.drain_changed();
+    let mut s = b.session(grant(&owner, &agent, Ops::READ | Ops::WRITE, 1_000_000));
+    assert!(matches!(
+        b.put_register(&mut s, "profile", "display_name", "x"),
+        Err(SdkError::UnknownCollection(c)) if c == "profile"
+    ));
+    assert!(matches!(
+        b.read_register(&mut s, "profile", "display_name"),
+        Err(SdkError::UnknownCollection(c)) if c == "profile"
+    ));
+    assert_eq!(b.counter("profile", "visits"), 0);
+    b.import("profile", &a.export("profile")).unwrap();
+    assert_eq!(b.text("profile", "bio"), "from a");
+    assert_eq!(b.counter("profile", "visits"), 4);
+
+    // Defining it keeps that document; writes land in it, the watcher sees them.
+    b.define(profile_schema());
+    assert_eq!(b.text("profile", "bio"), "from a");
+    let _ = watcher.drain_changed();
+    b.append_text(&mut s, "profile", "bio", ", then b").unwrap();
+    assert!(watcher.drain_changed());
+    assert_eq!(b.text("profile", "bio"), "from a, then b");
+
+    // Defining it again replaces the schema and still keeps the document.
+    b.define(Schema::new("profile").field("visits", CrdtType::Counter, Tier::Convergent));
+    assert_eq!(b.text("profile", "bio"), "from a, then b");
+    assert!(matches!(
+        b.append_text(&mut s, "profile", "bio", "!"),
+        Err(SdkError::UnknownField { .. })
+    ));
+    b.increment(&mut s, "profile", "visits", 1).unwrap();
+    assert_eq!(b.counter("profile", "visits"), 5);
+
+    // A name never defined, never written.
+    assert!(matches!(
+        b.increment(&mut s, "nope", "visits", 1),
+        Err(SdkError::UnknownCollection(c)) if c == "nope"
+    ));
+    assert_eq!(b.export("nope"), Vec::<u8>::new());
+    assert_eq!(b.text("nope", "bio"), "");
+    assert!(b.set_members("nope", "tags").is_empty());
+}
+
+/// A session is not bound to the replica that minted it. Authorized on one
+/// replica, it must still be refused by another that does not know its
+/// issuer, even when both have published the same number of keys.
+#[test]
+fn a_session_from_one_replica_is_judged_by_the_other() {
+    let (mut a, owner, agent) = setup();
+    let mut s = a.session(grant(&owner, &agent, Ops::READ | Ops::WRITE, 1_000_000));
+    a.put_register(&mut s, "profile", "display_name", "Ada").unwrap();
+
+    let mut b = Database::open(Identity::generate("did:mata:home-2").unwrap());
+    b.register_identity(&Identity::generate("did:mata:stranger").unwrap())
+        .unwrap();
+    b.set_clock(NOW);
+    b.define(profile_schema());
+    assert!(matches!(
+        b.put_register(&mut s, "profile", "display_name", "Eve"),
+        Err(SdkError::Denied(_))
+    ));
+    // Nothing was written there.
+    assert!(b.export("profile").is_empty());
+}
+
+/// Strong-tier uniqueness is per (collection, field). Names with a `/` once
+/// shared quorum keys: ("a/b", "c", "x") and ("a", "b/c", "x") both keyed
+/// "a/b/c/x", so the second claim was refused as AlreadyClaimed and
+/// unique_owner answered with the first field's owner.
+#[test]
+fn unique_claims_in_slashed_names_do_not_collide() {
+    let owner = Identity::generate("did:mata:owner").unwrap();
+    let mut db = Database::open(Identity::generate("did:mata:home-1").unwrap());
+    db.register_identity(&owner).unwrap();
+    db.set_clock(NOW);
+    db.define(Schema::new("a/b").field("c", CrdtType::Register, Tier::Strong));
+    db.define(Schema::new("a").field("b/c", CrdtType::Register, Tier::Strong));
+    let session_for = |db: &Database, collection: &str, bearer: &str| {
+        let cap = Capability::grant(
+            owner.did().clone(),
+            Did::from(bearer),
+            Scope::Collection(collection.into()),
+            Ops::READ | Ops::WRITE,
+        )
+        .unwrap()
+        .with_expiry(FAR)
+        .with_budget(1_000_000);
+        db.session(SignedCapability::sign(cap, &owner).unwrap())
+    };
+    let mut one = session_for(&db, "a/b", "did:agent:one");
+    let mut two = session_for(&db, "a", "did:agent:two");
+
+    assert_eq!(
+        db.claim_unique(&mut one, "a/b", "c", "x").unwrap(),
+        StrongResult::Committed
+    );
+    assert_eq!(
+        db.claim_unique(&mut two, "a", "b/c", "x").unwrap(),
+        StrongResult::Committed
+    );
+    assert_eq!(db.unique_owner("a/b", "c", "x").as_deref(), Some("did:agent:one"));
+    assert_eq!(db.unique_owner("a", "b/c", "x").as_deref(), Some("did:agent:two"));
+    // Each is still unique within its own field.
+    assert_eq!(
+        db.claim_unique(&mut two, "a", "b/c", "x").unwrap(),
+        StrongResult::Rejected(RejectReason::AlreadyClaimed)
+    );
+    // A `/` in the value cannot reach into another field either.
+    assert_eq!(db.unique_owner("a", "b", "c/x"), None);
+}

@@ -7,7 +7,7 @@
 //! commit, rollback-on-drop, read-your-writes, logical-order ranges). Running the
 //! same assertions over both is what proves that.
 
-use spacedb_store::{Durability, KvEngine, MemEngine, RedbEngine, Table, WriteTx};
+use spacedb_store::{Durability, KvEngine, MemEngine, RedbEngine, Readable, Table, WriteTx};
 
 // ─── scenarios (each generic over the engine) ────────────────────────────────
 
@@ -171,6 +171,71 @@ fn range_merges_staged_edits_in_order(e: &impl KvEngine) {
     w.commit().unwrap();
 }
 
+/// Tables touched again and again in one transaction, interleaved, plus a
+/// table that does not exist, asked for more than once: every access after
+/// the first is served from the transaction's table cache on redb.
+fn repeated_table_access_in_one_txn(e: &impl KvEngine) {
+    let a: Table<u64, u64> = Table::new("rep_a");
+    let b: Table<u64, u64> = Table::new("rep_b");
+    let ghost: Table<u64, u64> = Table::new("rep_ghost");
+    {
+        let mut w = e.begin_write(Durability::Immediate).unwrap();
+        for k in 0..20u64 {
+            a.put(&mut w, &k, &(k * 2)).unwrap();
+            b.put(&mut w, &k, &(k * 3)).unwrap();
+            assert_eq!(a.get(&w, &k).unwrap(), Some(k * 2));
+            assert_eq!(b.get(&w, &k).unwrap(), Some(k * 3));
+        }
+        assert!(a.delete(&mut w, &7).unwrap());
+        assert_eq!(a.get(&w, &7).unwrap(), None);
+        w.commit().unwrap();
+    }
+    let r = e.begin_read().unwrap();
+    for _ in 0..3 {
+        assert_eq!(ghost.get(&r, &1).unwrap(), None);
+        assert!(ghost.range(&r, &0, &100).unwrap().is_empty());
+    }
+    for k in 0..20u64 {
+        assert_eq!(a.get(&r, &k).unwrap(), (k != 7).then_some(k * 2));
+        assert_eq!(b.get(&r, &k).unwrap(), Some(k * 3));
+    }
+    assert_eq!(a.range(&r, &0, &100).unwrap().len(), 19);
+    assert_eq!(b.range(&r, &5, &10).unwrap().len(), 5);
+}
+
+/// A range whose lower bound is above its upper bound holds no key: it reads
+/// as empty, in a read and in a write transaction (committed rows and staged
+/// edits both present), for integer and string keys and raw byte bounds,
+/// on both engines. MemEngine used to panic inside `BTreeMap::range`.
+fn reversed_range_is_empty(e: &impl KvEngine) {
+    let t: Table<u64, u64> = Table::new("reversed");
+    let s: Table<String, u64> = Table::new("reversed_s");
+    {
+        let mut w = e.begin_write(Durability::Immediate).unwrap();
+        for k in 0..20u64 {
+            t.put(&mut w, &k, &k).unwrap();
+            s.put(&mut w, &format!("{}", (b'a' + k as u8) as char), &k).unwrap();
+        }
+        w.commit().unwrap();
+    }
+    let r = e.begin_read().unwrap();
+    assert!(t.range(&r, &10, &5).unwrap().is_empty());
+    assert!(t.range(&r, &7, &7).unwrap().is_empty());
+    assert!(s.range(&r, &"m".to_string(), &"c".to_string()).unwrap().is_empty());
+    assert!(r.range_raw("reversed", &[9u8; 8], &[1u8; 8]).unwrap().is_empty());
+    assert_eq!(t.range(&r, &5, &10).unwrap().len(), 5, "the forward range is untouched");
+    drop(r);
+
+    let mut w = e.begin_write(Durability::Immediate).unwrap();
+    t.put(&mut w, &50, &50).unwrap();
+    s.put(&mut w, &"zz".to_string(), &1).unwrap();
+    assert!(t.range(&w, &60, &0).unwrap().is_empty());
+    assert!(t.range(&w, &10, &5).unwrap().is_empty());
+    assert!(s.range(&w, &"zz".to_string(), &"a".to_string()).unwrap().is_empty());
+    assert!(w.range_raw("reversed", &[9u8; 8], &[1u8; 8]).unwrap().is_empty());
+    assert_eq!(t.range(&w, &5, &60).unwrap().len(), 16, "the forward range is untouched");
+}
+
 fn eventual_durability_round_trips(e: &impl KvEngine) {
     let t: Table<u64, String> = Table::new("eventual");
     let mut w = e.begin_write(Durability::Eventual).unwrap();
@@ -213,6 +278,8 @@ engine_suite!(
         rollback_on_drop,
         read_your_writes_in_range,
         range_merges_staged_edits_in_order,
+        repeated_table_access_in_one_txn,
+        reversed_range_is_empty,
         eventual_durability_round_trips,
     ]
 );
@@ -234,6 +301,8 @@ engine_suite!(
         rollback_on_drop,
         read_your_writes_in_range,
         range_merges_staged_edits_in_order,
+        repeated_table_access_in_one_txn,
+        reversed_range_is_empty,
         eventual_durability_round_trips,
     ]
 );

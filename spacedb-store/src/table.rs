@@ -54,7 +54,8 @@ where
 
     /// Insert or overwrite `key` → `value`.
     pub fn put(&self, tx: &mut impl WriteTx, key: &K, value: &V) -> StoreResult<()> {
-        tx.put_raw(&self.name, &key.encode(), &encode_value(value)?)
+        // Both buffers were built only to be stored: moved, not copied again.
+        tx.put_raw_owned(&self.name, key.encode(), encode_value(value)?)
     }
 
     /// Remove `key`. Returns `true` if a value was present.

@@ -1,6 +1,6 @@
 [package]
 name = "spacedb-store"
-version = "0.7.6"
+version = "0.8.0"
 edition = "2021"
 rust-version = "1.95"
 readme = "README.md"
@@ -40,7 +40,15 @@ serde = { version = "1", features = ["derive"] }
 # The AEAD value boundary (S2): per-collection DEK encrypts rows; the DEK is
 # wrapped under the vault key. AES-256-GCM, mirroring the home-computer DEK
 # envelope. All RustCrypto — MIT/Apache, no BUSL, wasm-clean.
-aes-gcm = "0.10"
+#
+# `zeroize` on the whole cipher chain: without it aes 0.8 leaves the expanded
+# key schedule (whose first two round keys ARE the 32-byte key) and the GHASH
+# key in dropped memory after every operation, so the vault key and the DEK
+# outlived the operation that needed them. aes and ghash are not used by name:
+# they are listed only so feature unification turns their `zeroize` on.
+aes-gcm = { version = "0.10", features = ["zeroize"] }
+aes = { version = "0.8", features = ["zeroize"] }
+ghash = { version = "0.5", features = ["zeroize"] }
 rand = "0.8"
 zeroize = { version = "1.7", features = ["derive"] }
 
@@ -58,7 +66,7 @@ thiserror = "1"
 # Transparent per-row compression inside the AEAD boundary (compress, then
 # encrypt â ciphertext is incompressible). Pure Rust, zero deps, RFC 8878
 # interop-verified against C zstd.
-rusty_zstd = "0.5.1"
+rusty_zstd = "0.5.4"
 
 # The durable engine: MIT/Apache-2.0 (no BUSL in the customer product), stable
 # on-disk format, crash-tested, synchronous (no async/sync bridge). See mission L0.

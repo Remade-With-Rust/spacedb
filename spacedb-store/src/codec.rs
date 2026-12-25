@@ -191,10 +191,34 @@ const ESC_TERM: u8 = 0x00; // 0x00 0x00 -> end of the byte string
 // handling, and real keys (UTF-8 strings) almost never contain one, so the
 // common case is a single copy rather than a push per byte.
 
+/// The index of the first [`ESC`] (`0x00`) byte in `bytes`: what
+/// `bytes.iter().position(|&b| b == ESC)` returns, eight bytes per step
+/// instead of one (that early-exit byte loop is not vectorized). In
+/// `(w - 0x01..01) & !w & 0x80..80` the lowest flagged byte is exactly the
+/// first zero byte: below it no borrow arises, and a byte >= 0x81 has its
+/// top bit set in `w` and so clear in `!w`. Bytes above it may be flagged
+/// spuriously, which is why only the lowest flag is read.
+#[inline]
+fn find_esc(bytes: &[u8]) -> Option<usize> {
+    const ONES: u64 = 0x0101_0101_0101_0101;
+    const HIGHS: u64 = 0x8080_8080_8080_8080;
+    let mut chunks = bytes.chunks_exact(8);
+    let mut at = 0;
+    for chunk in &mut chunks {
+        let w = u64::from_le_bytes(<[u8; 8]>::try_from(chunk).expect("chunks_exact(8) yields 8 bytes"));
+        let zeros = w.wrapping_sub(ONES) & !w & HIGHS;
+        if zeros != 0 {
+            return Some(at + (zeros.trailing_zeros() / 8) as usize);
+        }
+        at += 8;
+    }
+    chunks.remainder().iter().position(|&b| b == ESC).map(|i| at + i)
+}
+
 fn encode_bytes_escaped(bytes: &[u8], out: &mut Vec<u8>) {
     out.reserve(bytes.len() + 2);
     let mut rest = bytes;
-    while let Some(nul) = rest.iter().position(|&b| b == ESC) {
+    while let Some(nul) = find_esc(rest) {
         out.extend_from_slice(&rest[..nul]);
         out.extend_from_slice(&[ESC, ESC_LITERAL]);
         rest = &rest[nul + 1..];
@@ -208,7 +232,7 @@ fn decode_bytes_escaped(buf: &mut &[u8]) -> StoreResult<Vec<u8>> {
     let mut out = Vec::new();
     let mut i = 0;
     loop {
-        let Some(run) = data[i..].iter().position(|&b| b == ESC) else {
+        let Some(run) = find_esc(&data[i..]) else {
             return Err(StoreError::key_decode("unterminated byte string in key"));
         };
         let esc = i + run;
@@ -384,6 +408,53 @@ mod tests {
         let e2 = encode_value(&v).unwrap();
         assert_eq!(e1, e2, "postcard must be deterministic");
         assert_eq!(decode_value::<V>(&e1).unwrap(), v);
+    }
+
+    // --- the escape-byte search ---
+
+    #[test]
+    fn find_esc_matches_the_byte_loop() {
+        // Every length to 40, a zero at every position (or none), neighbours
+        // chosen to provoke the borrow (0x01, 0x80, 0x81, 0xFF next to a zero)
+        // and a second zero further on.
+        let fills = [0x01u8, 0x7F, 0x80, 0x81, 0xFE, 0xFF, b'a'];
+        for len in 0..=40usize {
+            for &fill in &fills {
+                for first in (0..=len).chain([usize::MAX]) {
+                    for second in [None, Some(first.wrapping_add(1)), Some(first.wrapping_add(9))] {
+                        let mut v = vec![fill; len];
+                        if first < len {
+                            v[first] = ESC;
+                        }
+                        if let Some(at) = second.filter(|&at| at < len) {
+                            v[at] = ESC;
+                        }
+                        let want = v.iter().position(|&b| b == ESC);
+                        assert_eq!(find_esc(&v), want, "{v:?}");
+                        // And on every suffix, as the decoder searches.
+                        for skip in 0..=len {
+                            let want = v[skip..].iter().position(|&b| b == ESC);
+                            assert_eq!(find_esc(&v[skip..]), want, "{v:?} from {skip}");
+                        }
+                    }
+                }
+            }
+        }
+        // Pseudo-random bytes, zeros sprinkled about one in ten.
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        for _ in 0..2000 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let len = (state % 70) as usize;
+            let v: Vec<u8> = (0..len)
+                .map(|i| {
+                    let b = (state.rotate_left(i as u32 * 7) & 0xFF) as u8;
+                    if b % 10 == 0 { ESC } else { b }
+                })
+                .collect();
+            assert_eq!(find_esc(&v), v.iter().position(|&b| b == ESC), "{v:?}");
+        }
     }
 
     // --- key codec: explicit tricky cases for the ordering law ---

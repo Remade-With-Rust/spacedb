@@ -1,6 +1,6 @@
 [package]
 name = "spacedb-replica"
-version = "0.7.6"
+version = "0.8.0"
 edition = "2021"
 rust-version = "1.95"
 readme = "README.md"
@@ -20,7 +20,7 @@ crate-type = ["rlib"]
 
 [dependencies]
 # The convergent document + its sync primitives (state vector / delta / merge).
-spacedb-crdt = { path = "../spacedb-crdt", version = "0.7.6", default-features = false }
+spacedb-crdt = { path = "../spacedb-crdt", version = "0.8.0", default-features = false }
 
 # Typed errors.
 thiserror = "1"

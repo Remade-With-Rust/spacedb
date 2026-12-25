@@ -28,6 +28,82 @@ fn text_push_insert_remove_and_read() {
 }
 
 #[test]
+fn text_remove_past_the_end_clamps_instead_of_panicking() {
+    // Each of these panicked inside yrs ("Couldn't remove N elements ..."),
+    // the second after deleting "b" inside the unwinding transaction.
+    let d = CrdtDoc::new(1);
+    d.text_push("t", "ab");
+    let before = d.revision();
+    d.text_remove("t", 5, 1); // starts past the end: nothing to remove
+    assert_eq!(d.text("t"), "ab");
+    assert_eq!(d.revision(), before, "nothing removed, nothing changed");
+    d.text_remove("t", 1, 5); // runs past the end: removes what is there
+    assert_eq!(d.text("t"), "a");
+    assert_eq!(d.revision(), before + 1);
+    d.text_remove("never-written", 0, 3);
+    assert_eq!(d.text("never-written"), "");
+    // An insert past the end appends, as it always has.
+    d.text_insert("t", 9, "z");
+    assert_eq!(d.text("t"), "az");
+}
+
+#[test]
+fn a_stale_range_after_a_concurrent_shrink_does_not_panic() {
+    let a = CrdtDoc::new(10);
+    let b = CrdtDoc::new(20);
+    a.text_push("doc", "hello");
+    b.apply_update(&a.encode_full()).unwrap();
+    // a reads a length, then b's concurrent removal arrives first.
+    let len = a.text_len("doc");
+    b.text_remove("doc", 0, 4);
+    a.apply_update(&b.encode_full()).unwrap();
+    a.text_remove("doc", len - 2, 2); // was valid when read; now past the end
+    assert_eq!(a.text("doc"), "o");
+    b.apply_update(&a.encode_full()).unwrap();
+    assert_eq!(a.text("doc"), b.text("doc"));
+}
+
+#[test]
+fn text_indices_and_length_count_characters() {
+    // yrs addresses the text in UTF-8 bytes. Before, text_len("h\u{e9}llo")
+    // was 6, and an index inside the two-byte "\u{e9}" panicked in yrs with a
+    // subtract-with-overflow (an index past it landed one byte off).
+    let d = CrdtDoc::new(1);
+    d.text_push("t", "h\u{e9}llo");
+    assert_eq!(d.text_len("t"), 5);
+    d.text_insert("t", 2, "x");
+    assert_eq!(d.text("t"), "h\u{e9}xllo");
+    d.text_remove("t", 1, 1);
+    assert_eq!(d.text("t"), "hxllo");
+
+    // Four-byte characters, inserts at both ends and past the end.
+    let e = CrdtDoc::new(2);
+    e.text_push("t", "a\u{1F600}b\u{e9}");
+    assert_eq!(e.text_len("t"), 4);
+    e.text_insert("t", 2, "\u{e9}");
+    assert_eq!(e.text("t"), "a\u{1F600}\u{e9}b\u{e9}");
+    e.text_insert("t", 0, "<");
+    e.text_insert("t", 6, ">");
+    e.text_insert("t", 40, "!");
+    assert_eq!(e.text("t"), "<a\u{1F600}\u{e9}b\u{e9}>!");
+    assert_eq!(e.text_len("t"), 8);
+    e.text_remove("t", 2, 2); // the emoji and the inserted e-acute
+    assert_eq!(e.text("t"), "<ab\u{e9}>!");
+    e.text_remove("t", 3, 50); // runs past the end, in characters
+    assert_eq!(e.text("t"), "<ab");
+    e.text_remove("t", 9, 1);
+    assert_eq!(e.text("t"), "<ab");
+
+    // Replicas agree on the characters.
+    let f = CrdtDoc::new(3);
+    f.apply_update(&e.encode_full()).unwrap();
+    f.text_insert("t", 1, "\u{3b1}\u{3b2}");
+    e.apply_update(&f.encode_full()).unwrap();
+    assert_eq!(e.text("t"), "<\u{3b1}\u{3b2}ab");
+    assert_eq!((e.text_len("t"), f.text_len("t")), (5, 5));
+}
+
+#[test]
 fn text_missing_field_is_empty() {
     let d = CrdtDoc::new(1);
     assert_eq!(d.text("nope"), "");

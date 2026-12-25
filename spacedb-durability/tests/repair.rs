@@ -159,3 +159,54 @@ fn repair_fails_without_fresh_homes() {
         DurabilityError::NotEnoughTargets { have: 0, need: 2 }
     ));
 }
+
+/// A manifest is read back from storage (`Manifest::decode` does no shape
+/// check) and its fields are public, so health and repair must refuse one
+/// that does not hold exactly one ref per shard in index order rather than
+/// index or subtract by it.
+#[test]
+fn health_refuses_a_manifest_with_more_refs_than_shards() {
+    let data = sample(300);
+    let (mut manifest, shards) = encode_snapshot(&data, 1, 2).unwrap(); // 3 refs
+    let fleet = base_fleet();
+    let placement = allocate(3, &fleet.online_targets()).unwrap();
+    distribute(&manifest, &shards, &placement, &fleet).unwrap();
+    manifest.parity_shards = 1; // claims 2 shards, still lists 3 (was: 2 - 3 underflow)
+    let err = health(&manifest, &placement, &fleet).unwrap_err();
+    assert!(matches!(err, DurabilityError::Manifest(_)), "{err:?}");
+}
+
+#[test]
+fn repair_refuses_a_ref_past_the_last_shard() {
+    let data = sample(400);
+    let (mut manifest, shards) = encode_snapshot(&data, 2, 1).unwrap();
+    let mut fleet = base_fleet();
+    let placement = allocate(6, &fleet.online_targets()).unwrap();
+    distribute(&manifest, &shards, &placement, &fleet).unwrap();
+    manifest.shards[2].index = 5; // refs [0, 1, 5] (was: index out of bounds panic)
+    fleet.kill(&placement.targets()[5].clone());
+    let err = repair(&manifest, &placement, &fleet).unwrap_err();
+    assert!(matches!(err, DurabilityError::Manifest(_)), "{err:?}");
+}
+
+#[test]
+fn repair_refuses_a_duplicated_ref_instead_of_storing_an_empty_shard() {
+    let data = sample(500);
+    let (mut manifest, shards) = encode_snapshot(&data, 2, 2).unwrap();
+    let mut fleet = base_fleet();
+    let placement = allocate(4, &fleet.online_targets()).unwrap();
+    distribute(&manifest, &shards, &placement, &fleet).unwrap();
+    let dup = manifest.shards[3].clone();
+    manifest.shards.push(dup); // refs [0, 1, 2, 3, 3]
+    fleet.kill(&placement.targets()[3].clone());
+    // Was: Ok, with an EMPTY blob stored under shard 3's hash on the second
+    // fresh home and the placement pointed at it, so every later recover
+    // failed with InvalidParams("shard 3 has length 0 ...").
+    let err = repair(&manifest, &placement, &fleet).unwrap_err();
+    assert!(matches!(err, DurabilityError::Manifest(_)), "{err:?}");
+    // Nothing was written: the well-formed manifest still repairs and recovers.
+    manifest.shards.pop();
+    let report = repair(&manifest, &placement, &fleet).unwrap();
+    assert_eq!(report.repaired_shards, vec![3]);
+    assert_eq!(recover(&manifest, &report.new_placement, &fleet).unwrap(), data);
+}

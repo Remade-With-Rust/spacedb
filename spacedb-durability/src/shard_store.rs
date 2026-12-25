@@ -39,6 +39,20 @@ pub trait ShardStore: Send + Sync {
         Ok(self.get(hash)?.map(|b| b.len()))
     }
 
+    /// How many of `hashes` are present: [`has`](Self::has) for each, summed
+    /// (a hash listed twice counts twice). A store behind a lock can take it
+    /// once for the whole list. The default asks `has` in order and returns
+    /// its first error.
+    fn count_held(&self, hashes: &[&[u8; 32]]) -> DurabilityResult<usize> {
+        let mut held = 0;
+        for hash in hashes {
+            if self.has(hash)? {
+                held += 1;
+            }
+        }
+        Ok(held)
+    }
+
     /// Remove `hash` (used by repair / GC). Absent keys are a no-op.
     fn delete(&self, hash: &[u8; 32]) -> DurabilityResult<()>;
 }
@@ -112,6 +126,11 @@ impl ShardStore for MemShardStore {
 
     fn len_of(&self, hash: &[u8; 32]) -> DurabilityResult<Option<usize>> {
         Ok(self.blobs.read().map_err(|_| poisoned())?.get(hash).map(Vec::len))
+    }
+
+    fn count_held(&self, hashes: &[&[u8; 32]]) -> DurabilityResult<usize> {
+        let blobs = self.blobs.read().map_err(|_| poisoned())?;
+        Ok(hashes.iter().filter(|hash| blobs.contains_key(**hash)).count())
     }
 
     fn delete(&self, hash: &[u8; 32]) -> DurabilityResult<()> {

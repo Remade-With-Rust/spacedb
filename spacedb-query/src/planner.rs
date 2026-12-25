@@ -14,7 +14,7 @@
 
 use crate::corroborate::FunctionRun;
 use crate::error::QueryResult;
-use crate::runtime::{FunctionRuntime, RunLimits};
+use crate::runtime::{FunctionRuntime, HashOrigin, RunLimits};
 use crate::snapshot::Snapshot;
 
 /// One shard of a query's data: a pinned snapshot, on a host that may be down.
@@ -107,8 +107,9 @@ pub fn run_query(
         if !shard.reachable {
             continue;
         }
-        let exec = runtime.run_prehashed(
+        let exec = runtime.run_attested(
             &map_hash,
+            HashOrigin::Computed,
             plan.map_wasm,
             shard.snapshot.bytes(),
             Some(shard.snapshot.hash()),
@@ -128,14 +129,14 @@ pub fn run_query(
         None
     } else {
         // Moved, not cloned; and one framing buffer serves every reduce step.
+        // A reduce step's attestation is not part of the outcome (only the
+        // maps' are), so its input and output are not hashed for one.
         let mut partials = partials.into_iter();
         let mut acc = partials.next().expect("partials is non-empty");
         let mut framed = Vec::new();
         for partial in partials {
             frame_pair_into(&mut framed, &acc, &partial);
-            acc = runtime
-                .run_prehashed(&reduce_hash, plan.reduce_wasm, &framed, None, &plan.limits)?
-                .output;
+            acc = runtime.run_output(&reduce_hash, plan.reduce_wasm, &framed, &plan.limits)?;
         }
         Some(acc)
     };

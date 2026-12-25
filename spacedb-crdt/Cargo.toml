@@ -1,6 +1,6 @@
 [package]
 name = "spacedb-crdt"
-version = "0.7.6"
+version = "0.8.0"
 edition = "2021"
 rust-version = "1.95"
 readme = "README.md"
@@ -34,7 +34,7 @@ serde_json = "1"
 # holds (spacedb-crdt -> spacedb-store, never a mata-* crate).
 # Default features off so a dependent can build with no C toolchain: the
 # `blake3-simd` feature below forwards spacedb-store's (on by default).
-spacedb-store = { path = "../spacedb-store", version = "0.7.6", default-features = false }
+spacedb-store = { path = "../spacedb-store", version = "0.8.0", default-features = false }
 
 # Typed errors.
 thiserror = "1"
@@ -59,3 +59,5 @@ proptest = "1"
 
 # Scratch redb files for the persistence tests (redb-backed engine).
 tempfile = "3"
+# Unpacks the 0.7.6 store fixture (tests/compat_v0_7_6.rs).
+rusty_zstd = "0.5.4"

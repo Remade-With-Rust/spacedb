@@ -66,13 +66,23 @@ impl CrdtStore {
         doc_id: &str,
         actor_id: u64,
     ) -> CrdtResult<CrdtDoc> {
-        let doc = CrdtDoc::new(actor_id);
+        // The yrs document is made where `CrdtDoc::new` made it, before the
+        // read, so its fresh client id is drawn at the same point.
+        let mut fresh = Some(yrs::Doc::new());
         let r = engine.begin_read()?;
-        // The state is merged straight out of the decrypted row - no copy of it.
-        if let Some(applied) = self.docs.get_with_by(&r, doc_id, |state| doc.apply_update(state))? {
-            applied?;
+        // The state is merged straight out of the decrypted row - no copy of
+        // it - in the transaction that creates the document's root map.
+        let loaded = self.docs.get_with_by(&r, doc_id, |state| {
+            let doc = fresh.take().expect("a row is read at most once");
+            CrdtDoc::from_doc_with_state(doc, actor_id, state)
+        })?;
+        match loaded {
+            Some(doc) => doc,
+            None => {
+                let doc = fresh.take().expect("no row was read");
+                Ok(CrdtDoc::from_doc(doc, actor_id, true))
+            }
         }
-        Ok(doc)
     }
 
     /// Receive side of anti-entropy: merge a remote `update` into the persisted

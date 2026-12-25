@@ -122,11 +122,27 @@ fn hash(bytes: &[u8]) -> [u8; 32] {
 }
 
 /// A node's append-only access log.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct AuditLog {
     entries: Vec<AuditEntry>,
     /// Reused encoding buffer for `record` (not part of the log).
     scratch: Vec<u8>,
+    /// Entries at this index and after were appended by [`record`](Self::record)
+    /// on this log (or the log it was cloned from), never handed in: their
+    /// sequence number, chain link and content hash hold by construction. The
+    /// entries before it came through [`from_entries`](Self::from_entries).
+    self_made_from: usize,
+}
+
+/// The log's entries and scratch buffer, as the derived `Debug` printed them
+/// before `self_made_from` (bookkeeping, not part of the log) was added.
+impl std::fmt::Debug for AuditLog {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuditLog")
+            .field("entries", &self.entries)
+            .field("scratch", &self.scratch)
+            .finish()
+    }
 }
 
 impl AuditLog {
@@ -137,6 +153,7 @@ impl AuditLog {
     /// Reconstruct a log from persisted entries (then [`verify`](Self::verify)).
     pub fn from_entries(entries: Vec<AuditEntry>) -> Self {
         Self {
+            self_made_from: entries.len(),
             entries,
             scratch: Vec::new(),
         }
@@ -205,6 +222,12 @@ impl AuditLog {
 
     /// Re-walk the chain: sequence, prev-hash links, content hashes, and each
     /// node signature against `node_public_key`. Any inconsistency is an error.
+    ///
+    /// Entries this log appended itself (see `self_made_from`) skip the
+    /// sequence, link and content-hash checks, which `record` made true by
+    /// construction and nothing can change since (the entries are private and
+    /// never lent mutably); their signatures are still checked against
+    /// `node_public_key`, which may not be the key that signed them.
     pub fn verify(&self, node_public_key: &[u8]) -> AuditResult<()> {
         // One key for the whole log, parsed at most once, and only if some
         // entry is not already known-verified. A key that does not parse fails
@@ -213,30 +236,48 @@ impl AuditLog {
         let mut canonical = Vec::new();
         let mut expected_prev = [0u8; 32];
         for (index, entry) in self.entries.iter().enumerate() {
-            if entry.seq != index as u64 {
-                return Err(AuditError::SeqMismatch(index as u64));
+            let made_here = index >= self.self_made_from;
+            if !made_here {
+                if entry.seq != index as u64 {
+                    return Err(AuditError::SeqMismatch(index as u64));
+                }
+                if entry.prev_hash != expected_prev {
+                    return Err(AuditError::BrokenChain(entry.seq));
+                }
+                content_bytes_into(
+                    &mut canonical,
+                    entry.seq,
+                    &entry.prev_hash,
+                    entry.at_unix,
+                    &entry.bearer,
+                    &entry.scope,
+                    entry.op,
+                    &entry.capability_id,
+                    &entry.decision,
+                )?;
+                if hash(&canonical) != entry.entry_hash {
+                    return Err(AuditError::HashMismatch(entry.seq));
+                }
             }
-            if entry.prev_hash != expected_prev {
-                return Err(AuditError::BrokenChain(entry.seq));
-            }
-            content_bytes_into(
-                &mut canonical,
-                entry.seq,
-                &entry.prev_hash,
-                entry.at_unix,
-                &entry.bearer,
-                &entry.scope,
-                entry.op,
-                &entry.capability_id,
-                &entry.decision,
-            )?;
-            if hash(&canonical) != entry.entry_hash {
-                return Err(AuditError::HashMismatch(entry.seq));
-            }
-            // `entry_hash` has just been checked to be BLAKE3(canonical): it is
-            // the message digest the verified-signature cache is keyed by.
+            // `entry_hash` is BLAKE3(canonical), checked just above or made so
+            // by `record`: it is the message digest the verified-signature
+            // cache is keyed by.
             let id = verification_id(node_public_key, &entry.entry_hash, &entry.node_signature);
             let signed = already_verified(&id) || {
+                if made_here {
+                    // The signature must be checked over the bytes themselves.
+                    content_bytes_into(
+                        &mut canonical,
+                        entry.seq,
+                        &entry.prev_hash,
+                        entry.at_unix,
+                        &entry.bearer,
+                        &entry.scope,
+                        entry.op,
+                        &entry.capability_id,
+                        &entry.decision,
+                    )?;
+                }
                 let ok = node_key
                     .get_or_insert_with(|| parse_sec1(node_public_key))
                     .as_ref()

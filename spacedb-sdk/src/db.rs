@@ -7,6 +7,7 @@
 //! and always available; sync is explicit CRDT merge, so the whole thing works with
 //! no network at all.
 
+use std::cell::RefCell;
 use std::collections::hash_map::DefaultHasher;
 use crate::names::NameMap;
 use std::hash::{Hash, Hasher};
@@ -32,8 +33,9 @@ pub struct Database {
     revocations: RevocationSet,
     rate_card: RateCard,
     clock: u64,
-    schemas: NameMap<Schema>,
-    docs: NameMap<CrdtDoc>,
+    /// Each collection's schema and document under one name, so a write
+    /// finds both with one lookup.
+    collections: NameMap<Collection>,
     quorum: QuorumGroup,
 }
 
@@ -50,8 +52,7 @@ impl Database {
             revocations: RevocationSet::new(),
             rate_card: default_rate_card(),
             clock: 0,
-            schemas: NameMap::default(),
-            docs: NameMap::default(),
+            collections: NameMap::default(),
             // a self-hosted 3-member strong-tier quorum (placement is the M4 seam)
             quorum: QuorumGroup::new(["q0", "q1", "q2"]),
         }
@@ -71,7 +72,20 @@ impl Database {
 
     /// Register a collection's schema.
     pub fn define(&mut self, schema: Schema) {
-        self.schemas.insert(schema.collection().to_string(), schema);
+        // Replaces an earlier schema; a document already there is kept.
+        match self.collections.get_mut(schema.collection()) {
+            Some(entry) => entry.schema = Some(schema),
+            None => {
+                let name = schema.collection().to_string();
+                self.collections.insert(
+                    name,
+                    Collection {
+                        schema: Some(schema),
+                        doc: None,
+                    },
+                );
+            }
+        }
     }
 
     /// Set the logical clock used for capability expiry checks.
@@ -81,7 +95,7 @@ impl Database {
 
     /// The micro-`$MATA` cost of one mutating op under the current rate card.
     pub fn write_cost(&self) -> u64 {
-        self.rate_card.price(&Usage::compute(WRITE_FUEL, 1))
+        write_cost(&self.rate_card)
     }
 
     /// Begin a session for the holder of `capability`.
@@ -105,9 +119,7 @@ impl Database {
         field: &str,
         value: &str,
     ) -> SdkResult<Outcome> {
-        let spec = self.require_field(collection, field, CrdtType::Register)?;
-        let tier = self.begin_write(session, collection, spec)?;
-        let doc = self.doc_mut(collection);
+        let (tier, doc) = self.begin_write(session, collection, field, CrdtType::Register)?;
         doc.set_register(field, &value).map_err(crdt_err)?;
         Ok(local_outcome(tier, session, doc))
     }
@@ -120,9 +132,7 @@ impl Database {
         field: &str,
         delta: i64,
     ) -> SdkResult<Outcome> {
-        let spec = self.require_field(collection, field, CrdtType::Counter)?;
-        let tier = self.begin_write(session, collection, spec)?;
-        let doc = self.doc_mut(collection);
+        let (tier, doc) = self.begin_write(session, collection, field, CrdtType::Counter)?;
         doc.increment(field, delta);
         Ok(local_outcome(tier, session, doc))
     }
@@ -135,9 +145,7 @@ impl Database {
         field: &str,
         text: &str,
     ) -> SdkResult<Outcome> {
-        let spec = self.require_field(collection, field, CrdtType::Text)?;
-        let tier = self.begin_write(session, collection, spec)?;
-        let doc = self.doc_mut(collection);
+        let (tier, doc) = self.begin_write(session, collection, field, CrdtType::Text)?;
         doc.text_push(field, text);
         Ok(local_outcome(tier, session, doc))
     }
@@ -150,9 +158,7 @@ impl Database {
         field: &str,
         element: &str,
     ) -> SdkResult<Outcome> {
-        let spec = self.require_field(collection, field, CrdtType::Set)?;
-        let tier = self.begin_write(session, collection, spec)?;
-        let doc = self.doc_mut(collection);
+        let (tier, doc) = self.begin_write(session, collection, field, CrdtType::Set)?;
         doc.set_add(field, element);
         Ok(local_outcome(tier, session, doc))
     }
@@ -221,9 +227,10 @@ impl Database {
         collection: &str,
         field: &str,
     ) -> SdkResult<(Option<String>, Outcome)> {
-        let spec = self.require_field(collection, field, CrdtType::Register)?;
+        let entry = self.collections.get(collection);
+        let spec = field_spec(entry, collection, field, CrdtType::Register)?;
         self.authorize_op(session, collection, Ops::READ)?;
-        let doc = self.docs.get(collection);
+        let doc = entry.and_then(|c| c.doc.as_ref());
         let value = match doc {
             Some(d) => d.get_register::<String>(field).map_err(crdt_err)?,
             None => None,
@@ -238,16 +245,16 @@ impl Database {
 
     /// Local (always-available) reads — the convergent view on this replica.
     pub fn counter(&self, collection: &str, field: &str) -> i64 {
-        self.docs.get(collection).map_or(0, |d| d.counter(field))
+        self.doc(collection).map_or(0, |d| d.counter(field))
     }
 
     pub fn text(&self, collection: &str, field: &str) -> String {
-        self.docs.get(collection).map_or_else(String::new, |d| d.text(field))
+        self.doc(collection)
+            .map_or_else(String::new, |d| d.text(field))
     }
 
     pub fn set_members(&self, collection: &str, field: &str) -> Vec<String> {
-        self.docs
-            .get(collection)
+        self.doc(collection)
             .map_or_else(Vec::new, |d| d.set_members(field))
     }
 
@@ -261,8 +268,7 @@ impl Database {
 
     /// Export this replica's state for a collection (offline sync).
     pub fn export(&self, collection: &str) -> Vec<u8> {
-        self.docs
-            .get(collection)
+        self.doc(collection)
             .map_or_else(Vec::new, |d| d.encode_full())
     }
 
@@ -279,74 +285,158 @@ impl Database {
         field: &str,
         expected: CrdtType,
     ) -> SdkResult<FieldSpec> {
-        let schema = self
-            .schemas
-            .get(collection)
-            .ok_or_else(|| SdkError::UnknownCollection(collection.to_string()))?;
-        let spec = schema.spec(field).ok_or_else(|| SdkError::UnknownField {
-            collection: collection.to_string(),
-            field: field.to_string(),
-        })?;
-        if spec.crdt != expected {
-            return Err(SdkError::WrongType {
-                field: field.to_string(),
-                expected,
-                found: spec.crdt,
-            });
-        }
-        Ok(spec)
+        field_spec(
+            self.collections.get(collection),
+            collection,
+            field,
+            expected,
+        )
     }
 
-    /// The shared write prologue: reject strong puts, authorize, then charge.
-    /// Returns the field's tier for outcome routing.
+    /// The shared write prologue, on one lookup of the collection: check the
+    /// field, reject strong puts, authorize, charge, then the collection's
+    /// document (created on its first write). Returns the field's tier for
+    /// outcome routing, and the document.
     fn begin_write(
-        &self,
+        &mut self,
         session: &mut Session,
         collection: &str,
-        spec: FieldSpec,
-    ) -> SdkResult<Tier> {
+        field: &str,
+        expected: CrdtType,
+    ) -> SdkResult<(Tier, &CrdtDoc)> {
+        let actor = self.actor_id;
+        let entry = self.collections.get_mut(collection);
+        let spec = field_spec(entry.as_deref(), collection, field, expected)?;
         if spec.tier == Tier::Strong {
             return Err(SdkError::StrongFieldNeedsClaim(collection.to_string()));
         }
-        self.authorize_op(session, collection, Ops::WRITE)?;
-        self.charge(session)?;
-        Ok(spec.tier)
-    }
-
-    fn authorize_op(&self, session: &mut Session, collection: &str, op: Ops) -> SdkResult<()> {
-        // The collection is passed as a name: no `Scope` (and no owned copy of
-        // the name) is built per op. Round 1 measured a cached Scope as worse
-        // than the copy; this has neither.
-        match session.capability.authorize_collection(
-            &session.actor,
-            collection,
-            op,
+        authorize(
             &self.directory,
             self.clock,
             &self.revocations,
-        ) {
-            Ok(Decision::Allow) => Ok(()),
-            Ok(Decision::Deny(reason)) => Err(SdkError::Denied(reason)),
-            Err(e) => Err(SdkError::Auth(e.to_string())),
-        }
+            session,
+            collection,
+            Ops::WRITE,
+        )?;
+        charge(&self.rate_card, session)?;
+        let entry = entry.expect("the field has a schema, so its collection is here");
+        let doc: &CrdtDoc = entry.doc.get_or_insert_with(|| new_doc(actor));
+        Ok((spec.tier, doc))
+    }
+
+    fn authorize_op(&self, session: &mut Session, collection: &str, op: Ops) -> SdkResult<()> {
+        authorize(
+            &self.directory,
+            self.clock,
+            &self.revocations,
+            session,
+            collection,
+            op,
+        )
     }
 
     fn charge(&self, session: &mut Session) -> SdkResult<()> {
-        let cost = self.write_cost();
-        session.budget.charge(cost).map_err(|e| match e {
-            MeterError::OverBudget { cost, remaining } => SdkError::OverBudget { cost, remaining },
-            other => SdkError::Auth(other.to_string()),
-        })
+        charge(&self.rate_card, session)
     }
 
+    /// A collection's document, if it has one.
+    fn doc(&self, collection: &str) -> Option<&CrdtDoc> {
+        self.collections
+            .get(collection)
+            .and_then(|c| c.doc.as_ref())
+    }
+
+    /// A collection's document, created (with its entry) on first use.
     fn doc_mut(&mut self, collection: &str) -> &CrdtDoc {
         let actor = self.actor_id;
-        self.docs
+        self.collections
             .entry(collection.to_string())
-            // Unlogged: the SDK never drains take_local_updates, so a logged document
-            // would encode every write into a buffer nobody reads (and grow it forever).
-            .or_insert_with(|| CrdtDoc::new_unlogged(actor))
+            .or_insert_with(|| Collection {
+                schema: None,
+                doc: None,
+            })
+            .doc
+            .get_or_insert_with(|| new_doc(actor))
     }
+}
+
+/// A collection's schema (once defined) and document (once first written,
+/// watched or imported into). An entry with no schema is a collection that was
+/// never defined, exactly as an absent one.
+struct Collection {
+    schema: Option<Schema>,
+    doc: Option<CrdtDoc>,
+}
+
+/// A collection's document. Unlogged: the SDK never drains take_local_updates,
+/// so a logged document would encode every write into a buffer nobody reads
+/// (and grow it forever).
+fn new_doc(actor: u64) -> CrdtDoc {
+    CrdtDoc::new_unlogged(actor)
+}
+
+/// `field`'s spec in `collection`'s schema, checked to be an `expected` CRDT.
+fn field_spec(
+    entry: Option<&Collection>,
+    collection: &str,
+    field: &str,
+    expected: CrdtType,
+) -> SdkResult<FieldSpec> {
+    let schema = entry
+        .and_then(|c| c.schema.as_ref())
+        .ok_or_else(|| SdkError::UnknownCollection(collection.to_string()))?;
+    let spec = schema.spec(field).ok_or_else(|| SdkError::UnknownField {
+        collection: collection.to_string(),
+        field: field.to_string(),
+    })?;
+    if spec.crdt != expected {
+        return Err(SdkError::WrongType {
+            field: field.to_string(),
+            expected,
+            found: spec.crdt,
+        });
+    }
+    Ok(spec)
+}
+
+/// Authorize `op` on `collection` for the session's actor.
+fn authorize(
+    directory: &MemKeyDirectory,
+    clock: u64,
+    revocations: &RevocationSet,
+    session: &mut Session,
+    collection: &str,
+    op: Ops,
+) -> SdkResult<()> {
+    // The collection is passed as a name: no `Scope` (and no owned copy of
+    // the name) is built per op. Round 1 measured a cached Scope as worse
+    // than the copy; this has neither.
+    match session.capability.authorize_collection(
+        &session.actor,
+        collection,
+        op,
+        directory,
+        clock,
+        revocations,
+    ) {
+        Ok(Decision::Allow) => Ok(()),
+        Ok(Decision::Deny(reason)) => Err(SdkError::Denied(reason)),
+        Err(e) => Err(SdkError::Auth(e.to_string())),
+    }
+}
+
+/// Charge the session one mutating op under `rate_card`.
+fn charge(rate_card: &RateCard, session: &mut Session) -> SdkResult<()> {
+    let cost = write_cost(rate_card);
+    session.budget.charge(cost).map_err(|e| match e {
+        MeterError::OverBudget { cost, remaining } => SdkError::OverBudget { cost, remaining },
+        other => SdkError::Auth(other.to_string()),
+    })
+}
+
+/// The micro-`$MATA` cost of one mutating op under `rate_card`.
+fn write_cost(rate_card: &RateCard) -> u64 {
+    rate_card.price(&Usage::compute(WRITE_FUEL, 1))
 }
 
 /// Convergent/causal writes are locally durable (`Local`); a causal field also
@@ -358,21 +448,69 @@ fn local_outcome(tier: Tier, session: &mut Session, doc: &CrdtDoc) -> Outcome {
     }
 }
 
-/// Run `f` on the quorum key `collection/field/value`, joined on the stack when
-/// it fits - the quorum only reads it (and copies it itself the first time it
-/// stores it) - and on the heap when it does not.
+thread_local! {
+    /// The buffer [`with_unique_key`] joins keys into, reused across calls.
+    static UNIQUE_KEY: RefCell<String> = const { RefCell::new(String::new()) };
+}
+
+/// The largest buffer [`UNIQUE_KEY`] keeps between calls, in bytes.
+const UNIQUE_KEY_KEEP: usize = 1024;
+
+/// Run `f` on the quorum key `collection/field/value` - the quorum only reads
+/// it (and copies it itself the first time it stores it). In the collection
+/// and the field, every `/` and `\` is escaped with a `\` (see
+/// [`push_key_part`]), so the first unescaped `/` ends the collection and the
+/// next the field, and two different (collection, field, value) triples never
+/// share a key; names without either character join exactly as before.
+///
+/// The key is joined into a reused per-thread `String`: pushing `&str` parts
+/// needs no UTF-8 check, where a stack buffer had to be zeroed and then
+/// validated with `from_utf8` (the crate forbids `unsafe`). A thread-local
+/// rather than a field keeps `Database` `Sync`; `f` (quorum code) never
+/// re-enters here, and a re-entrant call would still be correct, through a
+/// fresh `String`.
 fn with_unique_key<R>(collection: &str, field: &str, value: &str, f: impl FnOnce(&str) -> R) -> R {
-    let mut buf = [0u8; 128];
-    let len = collection.len() + field.len() + value.len() + 2;
-    if len > buf.len() {
-        return f(&format!("{collection}/{field}/{value}"));
+    let join = |key: &mut String| {
+        key.clear();
+        push_key_part(key, collection);
+        key.push('/');
+        push_key_part(key, field);
+        key.push('/');
+        key.push_str(value);
+    };
+    UNIQUE_KEY.with(|cell| match cell.try_borrow_mut() {
+        Ok(mut key) => {
+            join(&mut *key);
+            let r = f(key.as_str());
+            // An outsized value's key is not kept for the life of the thread.
+            if key.capacity() > UNIQUE_KEY_KEEP {
+                *key = String::new();
+            }
+            r
+        }
+        Err(_) => {
+            let mut key = String::new();
+            join(&mut key);
+            f(key.as_str())
+        }
+    })
+}
+
+/// Push a collection or field name into a quorum key with `/` and `\`
+/// escaped by a `\`. A plain `collection/field/value` join was ambiguous:
+/// ("a/b", "c", v) and ("a", "b/c", v) both made "a/b/c/v", so a claim in one
+/// field refused the other's and `unique_owner` answered for the wrong field.
+fn push_key_part(key: &mut String, part: &str) {
+    if !part.bytes().any(|b| b == b'/' || b == b'\\') {
+        key.push_str(part);
+        return;
     }
-    let mut at = 0;
-    for part in [collection, "/", field, "/", value] {
-        buf[at..at + part.len()].copy_from_slice(part.as_bytes());
-        at += part.len();
+    for ch in part.chars() {
+        if ch == '/' || ch == '\\' {
+            key.push('\\');
+        }
+        key.push(ch);
     }
-    f(std::str::from_utf8(&buf[..len]).expect("joined from &str parts"))
 }
 
 fn actor_id_for(did: &str) -> u64 {
@@ -392,4 +530,73 @@ fn default_rate_card() -> RateCard {
 
 fn crdt_err(e: CrdtError) -> SdkError {
     SdkError::Crdt(e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The key as the quorum sees it, decoded back: the collection and the
+    /// field up to their unescaped `/`, the value the rest.
+    fn decode(key: &str) -> (String, String, String) {
+        let mut parts = [String::new(), String::new()];
+        let mut chars = key.chars();
+        for part in &mut parts {
+            while let Some(ch) = chars.next() {
+                match ch {
+                    '\\' => part.push(chars.next().expect("an escape escapes something")),
+                    '/' => break,
+                    other => part.push(other),
+                }
+            }
+        }
+        let [c, f] = parts;
+        (c, f, chars.as_str().to_string())
+    }
+
+    /// The key is the plain `collection/field/value` text when neither name
+    /// holds a `/` or `\`, and always decodes back to its own triple, so no
+    /// two triples share a key: for parts empty, short, long (past the old
+    /// 128-byte stack buffer), non-ASCII and full of separators, called back to
+    /// back (the buffer is reused) and nested.
+    #[test]
+    fn unique_key_is_unambiguous_and_plain_for_plain_names() {
+        let long = "x".repeat(200);
+        let parts = [
+            "",
+            "a",
+            "users",
+            "user/name",
+            "/",
+            "\\",
+            "a\\/b",
+            "\u{e9}\u{2014}\u{fc}",
+            long.as_str(),
+        ];
+        let mut seen = std::collections::HashMap::new();
+        for c in parts {
+            for f in parts {
+                for v in parts {
+                    let key = with_unique_key(c, f, v, str::to_string);
+                    let plain = |s: &str| !s.contains('/') && !s.contains('\\');
+                    if plain(c) && plain(f) {
+                        assert_eq!(key, format!("{c}/{f}/{v}"));
+                    }
+                    assert_eq!(decode(&key), (c.to_string(), f.to_string(), v.to_string()));
+                    assert_eq!(seen.insert(key.clone(), (c, f, v)), None, "{key}");
+                    let nested = with_unique_key(c, f, v, |outer| {
+                        let inner = with_unique_key(v, f, c, str::to_string);
+                        (outer.to_string(), inner)
+                    });
+                    assert_eq!(nested.0, key);
+                    assert_eq!(decode(&nested.1), (v.to_string(), f.to_string(), c.to_string()));
+                }
+            }
+        }
+        // The colliding pair from the bug report.
+        assert_ne!(
+            with_unique_key("a/b", "c", "x", str::to_string),
+            with_unique_key("a", "b/c", "x", str::to_string)
+        );
+    }
 }

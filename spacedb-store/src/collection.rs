@@ -19,17 +19,17 @@
 
 use std::borrow::Cow;
 use std::marker::PhantomData;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use serde::{de::DeserializeOwned, Serialize};
 
 use crate::codec::{decode_value, decode_value_borrowed, encode_value_into, Bytes, KeyDecode, KeyEncode};
 use crate::compress::{pack_value_in_place, unpack_value, unpack_value_into, Compression};
-use aes_gcm::Aes256Gcm;
 
 use crate::crypto::{
     cipher_for, open_row_in_place_with, seal_row_in_place_with, unwrap_dek, wrap_fresh_dek,
-    KeyProvider, RowOpener, WrappedDek, NONCE_LEN,
+    KeyProvider, RowCipher, RowOpener, WrappedDek, NONCE_LEN, TAG_LEN,
 };
 use crate::engine::{Durability, KvEngine, Readable, WriteTx};
 use crate::error::{StoreError, StoreResult};
@@ -94,12 +94,23 @@ pub struct Collection<K, V> {
     /// Write-side compression policy; reads always honor the per-row format
     /// byte, so this can differ between openers without stranding rows.
     compression: Compression,
+    /// Capacity for the next sealed row's buffer: the unpacked size of the
+    /// last row this handle sealed (nonce, format byte, value and tag),
+    /// between [`ROW_CAPACITY_HINT`] and [`ROW_CAPACITY_CAP`]. Rows of one
+    /// collection are usually alike in size, so a row past the fixed hint no
+    /// longer regrows 256 -> 512 -> 1024 -> ... on every put. Only a capacity:
+    /// it never changes a byte.
+    row_hint: AtomicUsize,
     _types: PhantomData<fn() -> (K, V)>,
 }
 
 /// Initial capacity of a sealed row's buffer (nonce, format byte, a typical
 /// encoded value and the tag). Larger rows still grow; `put_raw_owned` trims.
 const ROW_CAPACITY_HINT: usize = 256;
+
+/// The most a sealed row's buffer reserves up front from the last row's size,
+/// so one huge value does not make every small row after it reserve as much.
+const ROW_CAPACITY_CAP: usize = 64 * 1024;
 
 impl<K, V> std::fmt::Debug for Collection<K, V> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -219,6 +230,7 @@ where
             key_provider,
             format,
             compression,
+            row_hint: AtomicUsize::new(ROW_CAPACITY_HINT),
             _types: PhantomData,
         }
     }
@@ -245,7 +257,7 @@ where
     /// its cipher to `f`. Done per operation, and nothing is kept afterwards, so
     /// a mid-session lock takes effect immediately and no key material outlives
     /// the operation that needed it.
-    fn with_cipher<R>(&self, f: impl FnOnce(&Aes256Gcm) -> StoreResult<R>) -> StoreResult<R> {
+    fn with_cipher<R>(&self, f: impl FnOnce(&RowCipher) -> StoreResult<R>) -> StoreResult<R> {
         let vault_key = self.key_provider.vault_key()?;
         let dek = unwrap_dek(&vault_key, &self.name, &self.wrapped_dek)?;
         f(&cipher_for(&dek))
@@ -256,21 +268,35 @@ where
     /// `format_byte ‖ payload` (compressing per policy) for prefixed ones. It is
     /// built in one buffer — encoded straight after the nonce slot, packed and
     /// sealed in place — so the value is never copied between stages.
-    fn seal_value(&self, cipher: &Aes256Gcm, key_bytes: &[u8], value: &V) -> StoreResult<Vec<u8>> {
+    fn seal_value(&self, cipher: &RowCipher, key_bytes: &[u8], value: &V) -> StoreResult<Vec<u8>> {
         // Room for a typical row up front, so encoding does not grow the buffer
-        // 12 -> 24 -> 48 -> ... through a chain of reallocations.
-        let mut row = Vec::with_capacity(ROW_CAPACITY_HINT);
+        // 12 -> 24 -> 48 -> ... through a chain of reallocations: the size of
+        // the last row sealed here, or the fixed hint for the first.
+        let mut row = Vec::with_capacity(self.row_hint.load(Ordering::Relaxed));
         row.resize(NONCE_LEN, 0);
         match self.format {
-            ValueFormat::Legacy => row = encode_value_into(value, row)?,
+            ValueFormat::Legacy => {
+                row = encode_value_into(value, row)?;
+                self.note_row_len(row.len());
+            }
             ValueFormat::Prefixed => {
                 row.push(0); // the format byte's slot
                 row = encode_value_into(value, row)?;
+                // Recorded before packing: a compressed row is smaller, but
+                // the next value has to be encoded in full first.
+                self.note_row_len(row.len());
                 pack_value_in_place(&mut row, NONCE_LEN, self.compression);
             }
         }
         seal_row_in_place_with(cipher, &self.name, key_bytes, self.schema_version, &mut row)?;
         Ok(row)
+    }
+
+    /// Remember an unpacked row of `len` bytes (nonce, format byte, value) as
+    /// the next row's capacity, with room for the tag the seal appends.
+    fn note_row_len(&self, len: usize) {
+        let hint = (len + TAG_LEN).clamp(ROW_CAPACITY_HINT, ROW_CAPACITY_CAP);
+        self.row_hint.store(hint, Ordering::Relaxed);
     }
 
     /// Decode a sealed-and-opened plaintext back into a value.
@@ -402,5 +428,51 @@ impl<K: KeyEncode + KeyDecode> Collection<K, Bytes> {
         };
         let bytes: &[u8] = decode_value_borrowed(&encoded)?;
         Ok(Some(f(bytes)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::codec::encode_value;
+    use crate::crypto::StaticKeyProvider;
+    use crate::MemEngine;
+
+    /// The row-capacity hint follows the last row and only ever changes a
+    /// capacity: rows of every size (below the fixed hint, past it, past the
+    /// cap, alternating) store exactly `nonce ‖ format ‖ encoded ‖ tag` and
+    /// read back as written, compressed or not.
+    #[test]
+    fn row_hint_changes_no_row() {
+        let engine = MemEngine::new();
+        let provider: Arc<dyn KeyProvider> = Arc::new(StaticKeyProvider::new([7; 32]));
+        let sizes = [0usize, 10, 300, 70_000, 5, 1000, 1000, 200_000, 3, 240, 241, 4096];
+        for compression in [Compression::Off, Compression::default()] {
+            let name = format!("hint{}", matches!(compression, Compression::Off));
+            let col: Collection<u64, Bytes> =
+                Collection::open_or_create_with(&engine, provider.clone(), name.as_str(), 1, compression)
+                    .unwrap();
+            let values: Vec<Bytes> = sizes
+                .iter()
+                .enumerate()
+                .map(|(i, &n)| Bytes((0..n).map(|j| ((i * 31 + j * 7) % 251) as u8).collect()))
+                .collect();
+            let mut w = engine.begin_write(Durability::Immediate).unwrap();
+            for (i, v) in values.iter().enumerate() {
+                col.put(&mut w, &(i as u64), v).unwrap();
+                let hint = col.row_hint.load(Ordering::Relaxed);
+                assert!((ROW_CAPACITY_HINT..=ROW_CAPACITY_CAP).contains(&hint));
+                if compression == Compression::Off {
+                    let stored = w.get_raw(&name, &(i as u64).encode()).unwrap().unwrap();
+                    let encoded = encode_value(v).unwrap();
+                    assert_eq!(stored.len(), NONCE_LEN + 1 + encoded.len() + TAG_LEN, "row {i}");
+                }
+            }
+            w.commit().unwrap();
+            let r = engine.begin_read().unwrap();
+            for (i, v) in values.iter().enumerate() {
+                assert_eq!(col.get(&r, &(i as u64)).unwrap().as_ref(), Some(v), "row {i}");
+            }
+        }
     }
 }

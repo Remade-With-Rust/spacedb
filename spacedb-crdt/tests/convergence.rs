@@ -25,6 +25,55 @@ fn counter_increments_accumulate_for_one_actor() {
 }
 
 #[test]
+fn a_field_name_holding_the_separator_does_not_feed_another_counter() {
+    // "a\u{1}b"'s subtotal key starts with "a"'s key prefix; counter("a")
+    // used to add it in (5 here).
+    let d = CrdtDoc::new(1);
+    d.increment("a\u{1}b", 5);
+    assert_eq!(d.counter("a"), 0);
+    assert_eq!(d.counter("a\u{1}b"), 5);
+    d.increment("a", 2);
+    d.increment("a\u{1}", 7);
+    d.increment("a\u{1}\u{1}", 11);
+    assert_eq!(d.counter("a"), 2);
+    assert_eq!(d.counter("a\u{1}"), 7);
+    assert_eq!(d.counter("a\u{1}\u{1}"), 11);
+
+    // The same on a replica that merged another actor's subtotals.
+    let e = CrdtDoc::new(2);
+    e.increment("a", 3);
+    e.increment("a\u{1}b", 100);
+    e.apply_update(&d.encode_full()).unwrap();
+    assert_eq!(e.counter("a"), 5);
+    assert_eq!(e.counter("a\u{1}b"), 105);
+}
+
+#[test]
+fn counter_arithmetic_wraps_instead_of_panicking() {
+    // Both panicked with "attempt to add with overflow" in any build with
+    // overflow checks (tests, debug); a release build already wrapped.
+    let d = CrdtDoc::new(1);
+    d.increment("x", i64::MAX);
+    d.increment("x", 1); // this actor's own subtotal overflows
+    assert_eq!(d.counter("x"), i64::MIN);
+    d.increment("x", -1); // and comes back: the counter is exact mod 2^64
+    assert_eq!(d.counter("x"), i64::MAX);
+
+    // Two actors whose subtotals overflow only when summed.
+    let a = CrdtDoc::new(10);
+    let b = CrdtDoc::new(20);
+    a.increment("y", i64::MAX);
+    b.increment("y", 1);
+    a.apply_update(&b.encode_full()).unwrap();
+    b.apply_update(&a.encode_full()).unwrap();
+    assert_eq!(a.counter("y"), i64::MIN);
+    assert_eq!(b.counter("y"), i64::MIN, "every replica gets the same total");
+    a.increment("y", -2);
+    b.apply_update(&a.encode_full()).unwrap();
+    assert_eq!((a.counter("y"), b.counter("y")), (i64::MAX - 1, i64::MAX - 1));
+}
+
+#[test]
 fn concurrent_counter_increments_merge_by_sum() {
     let a = CrdtDoc::new(10);
     let b = CrdtDoc::new(20);

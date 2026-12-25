@@ -44,15 +44,29 @@ pub struct SyncSession<T: Transport> {
     /// The peer's most recently announced state vector, recorded in `pump`. Used
     /// to compute convergence lag honestly (how far behind the peer we are).
     last_peer_sv: RefCell<Option<Vec<u8>>>,
+    /// The buffer [`pump`](Self::pump) drains the transport into, kept
+    /// between pumps (empty outside one) so a pump that receives frames does
+    /// not allocate a fresh list for them.
+    inbox: RefCell<Vec<Vec<u8>>>,
 }
+
+/// An inbox that grew past this many slots in one pump is not kept.
+const INBOX_KEEP_MAX: usize = 1024;
 
 impl<T: Transport> SyncSession<T> {
     /// Wrap `doc` and `transport` into a session.
+    ///
+    /// Make `doc` with [`CrdtDoc::new_unlogged`] unless something else drains
+    /// its [`take_local_updates`](CrdtDoc::take_local_updates): the session
+    /// reconciles by state vector and never drains that log, so a logged
+    /// document ([`CrdtDoc::new`]) buffers every local write's update for as
+    /// long as the session lives.
     pub fn new(doc: CrdtDoc, transport: T) -> Self {
         Self {
             doc,
             transport,
             last_peer_sv: RefCell::new(None),
+            inbox: RefCell::new(Vec::new()),
         }
     }
 
@@ -83,12 +97,36 @@ impl<T: Transport> SyncSession<T> {
     /// state vector answered, or an update merged). Returning `0` means the
     /// session is momentarily quiescent.
     pub fn pump(&self) -> ReplicaResult<usize> {
+        // Taken, not borrowed for the pump: a transport that pumps this
+        // session again from inside `send` finds an empty inbox, not a
+        // borrow panic.
+        let mut inbox = self.inbox.take();
+        self.transport.drain_into(&mut inbox);
+        let result = self.handle(&mut inbox);
+        // `handle` drained every frame, also on an early error (the drain's
+        // drop discards the rest, as dropping the drained list did).
+        if inbox.capacity() <= INBOX_KEEP_MAX {
+            *self.inbox.borrow_mut() = inbox;
+        }
+        result
+    }
+
+    /// The body of [`pump`](Self::pump), over the frames just drained.
+    fn handle(&self, inbox: &mut Vec<Vec<u8>>) -> ReplicaResult<usize> {
         let mut actions = 0;
-        for frame in self.transport.drain() {
+        for frame in inbox.drain(..) {
             match SyncMessage::decode_ref(&frame)? {
                 SyncFrame::StateVector(their_sv) => {
-                    // Record the peer's frontier so we can report honest lag.
-                    *self.last_peer_sv.borrow_mut() = Some(their_sv.to_vec());
+                    // Record the peer's frontier so we can report honest lag,
+                    // in the last frontier's buffer: the same bytes, without
+                    // a fresh allocation and a free per announce.
+                    match &mut *self.last_peer_sv.borrow_mut() {
+                        Some(kept) => {
+                            kept.clear();
+                            kept.extend_from_slice(their_sv);
+                        }
+                        slot => *slot = Some(their_sv.to_vec()),
+                    }
                     let delta = self.doc.encode_update_since(their_sv)?;
                     self.transport.send_owned(SyncMessage::Update(delta).into_frame())?;
                     actions += 1;

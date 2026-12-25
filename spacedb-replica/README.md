@@ -27,10 +27,14 @@ use spacedb_crdt::CrdtDoc;
 use spacedb_replica::{connected_pair, SyncSession};
 
 let (ta, tb, link) = connected_pair();
-let a = SyncSession::new(CrdtDoc::new(10), ta);
-let b = SyncSession::new(CrdtDoc::new(20), tb);
+// `new_unlogged`: a session syncs by state vector and never drains the
+// document's raw-update log, so a logged document (`CrdtDoc::new`) would
+// keep every local write's update buffered for the session's whole life.
+let a = SyncSession::new(CrdtDoc::new_unlogged(10), ta);
+let b = SyncSession::new(CrdtDoc::new_unlogged(20), tb);
 
 a.doc().set_register("title", &"hello".to_string()).unwrap();
+assert!(a.doc().take_local_updates().is_empty(), "nothing buffered");
 
 // Announce your frontier, then pump until nothing more moves.
 a.announce().unwrap();

@@ -107,8 +107,14 @@ impl Dashboard {
             HealthStatus::Red => "RED",
         };
         // Written straight into `out`: `push_str(&format!(..))` built and
-        // dropped a String per line. Writing to a String cannot fail.
-        let mut out = String::new();
+        // dropped a String per line. Writing to a String cannot fail. Sized up
+        // front for the alert lines, so it is not regrown and copied as it fills.
+        let alert_bytes: usize = self
+            .alerts
+            .iter()
+            .map(|a| ALERT_LINE_OVERHEAD + a.subject.len() + a.detail.len())
+            .sum();
+        let mut out = String::with_capacity(HEADER_BYTES + alert_bytes);
         let _ = writeln!(out, "SpaceDB Operator Console — fleet {badge}");
         let _ = writeln!(
             out,
@@ -149,8 +155,81 @@ impl Dashboard {
         );
         let _ = writeln!(out, "Alerts:   {} ({} critical)", self.alerts.len(), self.critical_count());
         for a in &self.alerts {
-            let _ = writeln!(out, "  [{:?}] {:?} {} — {}", a.severity, a.kind, a.subject, a.detail);
+            push_alert_line(&mut out, a);
         }
         out
+    }
+}
+
+/// Room for the six header lines of [`Dashboard::render_text`].
+const HEADER_BYTES: usize = 512;
+/// An alert line's bytes besides its subject and detail: the indent, the
+/// brackets and spaces, the dash, the newline and the two longest names.
+const ALERT_LINE_OVERHEAD: usize = 48;
+
+/// One alert line, `"  [{severity:?}] {kind:?} {subject} — {detail}\n"`, pushed
+/// piece by piece: `writeln!` paid dyn `write_str` calls and padding checks for
+/// each of its nine pieces, on every one of hundreds of lines.
+fn push_alert_line(out: &mut String, a: &Alert) {
+    out.push_str("  [");
+    out.push_str(a.severity.debug_name());
+    out.push_str("] ");
+    out.push_str(a.kind.debug_name());
+    out.push(' ');
+    out.push_str(&a.subject);
+    out.push_str(" — ");
+    out.push_str(&a.detail);
+    out.push('\n');
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::alerts::AlertKind;
+    use std::fmt::Write as _;
+
+    /// Each alert line is byte for byte the `writeln!` form it replaced, for
+    /// every severity and kind (so `debug_name` is the derived `Debug`) and
+    /// subjects and details empty, plain and non-ASCII.
+    #[test]
+    fn alert_lines_match_the_formatted_form() {
+        let severities = [Severity::Critical, Severity::Warning, Severity::Info];
+        let kinds = [
+            AlertKind::ShardLost,
+            AlertKind::QuorumLost,
+            AlertKind::ShardAtRisk,
+            AlertKind::ShardUnderReplicated,
+            AlertKind::ShardOverReplicated,
+            AlertKind::HomeOffline,
+            AlertKind::ReplicaLagHigh,
+            AlertKind::AgentBudgetExhausted,
+            AlertKind::AgentBudgetLow,
+        ];
+        let texts = ["", "shard-17", "did:agent:x", "é — ü {} %"];
+        let mut new = String::new();
+        let mut old = String::new();
+        for severity in severities {
+            assert_eq!(severity.debug_name(), format!("{severity:?}"));
+            for kind in kinds {
+                assert_eq!(kind.debug_name(), format!("{kind:?}"));
+                for subject in texts {
+                    for detail in texts {
+                        let a = Alert {
+                            severity,
+                            kind,
+                            subject: subject.to_string(),
+                            detail: detail.to_string(),
+                        };
+                        push_alert_line(&mut new, &a);
+                        let _ = writeln!(
+                            old,
+                            "  [{:?}] {:?} {} — {}",
+                            a.severity, a.kind, a.subject, a.detail
+                        );
+                    }
+                }
+            }
+        }
+        assert_eq!(new, old);
     }
 }

@@ -295,10 +295,12 @@ impl HeldCapability {
                 return Ok(Some(DenyReason::BadSignature));
             }
             self.verified_under = Some(key);
-            self.verified_generation = generation;
-        } else if self.verified_generation.is_none() {
-            self.verified_generation = generation;
         }
+        // The key is the verified one as of `generation` (read before the key
+        // was): remember it, so the next call at this generation skips the
+        // read. Only filling it while empty lost the fast path for good after
+        // the first unrelated publish.
+        self.verified_generation = generation;
         if revocations.is_revoked(&self.signed.capability.id) {
             return Ok(Some(DenyReason::Revoked));
         }
@@ -345,4 +347,44 @@ pub fn authorize_chain(
         return Ok(Decision::Deny(reason));
     }
     Ok(Decision::Allow)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Capability, Identity, MemKeyDirectory};
+
+    /// After an unrelated publish moves the generation, a call that confirms
+    /// the issuer's key is unchanged records the new generation, so the next
+    /// call takes the fast path again (it used to keep the stale one forever).
+    #[test]
+    fn an_unrelated_publish_does_not_lose_the_fast_path() {
+        let owner = Identity::generate("did:mata:owner").unwrap();
+        let agent = Did::from("did:agent:bot");
+        let dir = MemKeyDirectory::new();
+        dir.publish(&owner).unwrap();
+        let cap = Capability::grant(
+            owner.did().clone(),
+            agent.clone(),
+            crate::Scope::Collection("notes".into()),
+            Ops::READ,
+        )
+        .unwrap();
+        let signed = SignedCapability::sign(cap, &owner).unwrap();
+        let mut held = HeldCapability::new(signed);
+        let revs = RevocationSet::new();
+        let allow = |held: &mut HeldCapability| {
+            held.authorize_collection(&agent, "notes", Ops::READ, &dir, 0, &revs)
+                .unwrap()
+        };
+        assert_eq!(allow(&mut held), Decision::Allow);
+        assert_eq!(held.verified_generation, dir.generation());
+
+        dir.publish(&Identity::generate("did:mata:someone-else").unwrap())
+            .unwrap();
+        assert_ne!(held.verified_generation, dir.generation());
+        assert_eq!(allow(&mut held), Decision::Allow);
+        assert_eq!(held.verified_generation, dir.generation());
+        assert_eq!(allow(&mut held), Decision::Allow);
+    }
 }

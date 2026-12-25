@@ -29,8 +29,9 @@
 
 use std::ops::Range;
 
+use aes_gcm::aead::consts::U12;
 use aes_gcm::aead::{Aead, AeadInPlace, KeyInit, Payload};
-use aes_gcm::{Aes256Gcm, Key, Nonce, Tag};
+use aes_gcm::{AesGcm, Key, Nonce, Tag};
 use rand::rngs::OsRng;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
@@ -162,10 +163,18 @@ pub struct WrappedDek {
     pub wrap_ciphertext: Vec<u8>,
 }
 
+/// AES-256-GCM over the encrypt-only AES-256. GCM never runs the block
+/// cipher backwards (CTR mode and the GHASH key both encrypt), so the full
+/// `Aes256` that `aes_gcm::Aes256Gcm` uses built a decryption key schedule
+/// on every construction (13 `aesimc` and a 240-byte copy on the AES-NI
+/// path) that nothing ever read. Same block cipher, so the same ciphertexts,
+/// tags and errors.
+pub(crate) type RowCipher = AesGcm<aes_gcm::aes::Aes256Enc, U12>;
+
 /// The AES-256-GCM instance for a key: the AES key schedule plus the GHASH
 /// key, which is what every seal and open would otherwise rebuild.
-pub(crate) fn cipher_for(key: &[u8; KEY_LEN]) -> Aes256Gcm {
-    Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(key.as_slice()))
+pub(crate) fn cipher_for(key: &[u8; KEY_LEN]) -> RowCipher {
+    RowCipher::new(Key::<RowCipher>::from_slice(key.as_slice()))
 }
 
 /// Generate a fresh random DEK and wrap it under `vault_key`, binding
@@ -363,7 +372,7 @@ pub(crate) fn seal_row_in_place(
 /// [`seal_row_in_place`] with the DEK's cipher already built (a collection
 /// keeps it across rows). Same bytes.
 pub(crate) fn seal_row_in_place_with(
-    cipher: &Aes256Gcm,
+    cipher: &RowCipher,
     table: &str,
     key: &[u8],
     schema_version: u32,
@@ -414,7 +423,7 @@ pub fn open_row(
 /// straight out of the buffer the engine handed back instead of allocating a
 /// plaintext copy. Same checks, same errors, same plaintext.
 pub(crate) fn open_row_in_place_with(
-    cipher: &Aes256Gcm,
+    cipher: &RowCipher,
     table: &str,
     key: &[u8],
     schema_version: u32,
@@ -424,7 +433,7 @@ pub(crate) fn open_row_in_place_with(
 }
 
 fn open_in_place_with(
-    cipher: &Aes256Gcm,
+    cipher: &RowCipher,
     aad: &[u8],
     sealed: &mut [u8],
 ) -> Result<Range<usize>, CryptoError> {
@@ -449,13 +458,13 @@ fn open_in_place_with(
 /// rather than once per row, and reuses one AAD buffer. Each row opens
 /// byte-for-byte as [`open_row`] would open it.
 pub(crate) struct RowOpener {
-    cipher: Aes256Gcm,
+    cipher: RowCipher,
     aad: Vec<u8>,
 }
 
 impl RowOpener {
     /// An opener around the DEK's already-built cipher.
-    pub(crate) fn from_cipher(cipher: Aes256Gcm) -> Self {
+    pub(crate) fn from_cipher(cipher: RowCipher) -> Self {
         Self {
             cipher,
             aad: Vec::new(),
@@ -501,6 +510,45 @@ mod tests {
         std::fs::write(&path, [1u8; 5]).unwrap();
         assert_eq!(load_or_create_key_file(&path).unwrap_err().kind(), std::io::ErrorKind::InvalidData);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn key_schedules_are_wiped_on_drop() {
+        // Every cipher built here expands the vault key or a DEK into an AES
+        // key schedule whose first two round keys are the key itself. aes
+        // wipes it on drop only with its `zeroize` feature, and marks that
+        // with `ZeroizeOnDrop`: without the feature this does not compile.
+        fn wiped_on_drop<T: zeroize::ZeroizeOnDrop>() {}
+        wiped_on_drop::<aes_gcm::aes::Aes256Enc>();
+        wiped_on_drop::<aes_gcm::aes::Aes256>();
+        // And the row cipher still works with the wiping on.
+        let sealed = seal_row(&[0x33; KEY_LEN], "t", b"k", 1, b"secret").unwrap();
+        assert_eq!(open_row(&[0x33; KEY_LEN], "t", b"k", 1, &sealed).unwrap(), b"secret");
+    }
+
+    #[test]
+    fn encrypt_only_cipher_matches_aes256gcm() {
+        // The row cipher must be AES-256-GCM bit for bit: same ciphertext and
+        // tag as the crate's own Aes256Gcm, each opening what the other sealed.
+        use aes_gcm::Aes256Gcm;
+        for i in 0..96usize {
+            let key: [u8; KEY_LEN] = std::array::from_fn(|j| (i * 131 + j * 17 + (i ^ j)) as u8);
+            let nonce: [u8; NONCE_LEN] = std::array::from_fn(|j| (i * 7 + j * 29) as u8);
+            let msg: Vec<u8> = (0..(i * 5) % 211).map(|j| (j * 13 + i) as u8).collect();
+            let aad: Vec<u8> = (0..i % 37).map(|j| (j * 3 + 1) as u8).collect();
+            let ours = cipher_for(&key);
+            let theirs = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&key));
+            let payload = || Payload { msg: &msg, aad: &aad };
+            let a = ours.encrypt(Nonce::from_slice(&nonce), payload()).unwrap();
+            let b = theirs.encrypt(Nonce::from_slice(&nonce), payload()).unwrap();
+            assert_eq!(a, b, "case {i}");
+            let back = ours.decrypt(Nonce::from_slice(&nonce), Payload { msg: &b, aad: &aad }).unwrap();
+            assert_eq!(back, msg, "case {i}");
+            let mut bad = a.clone();
+            bad[0] ^= 1;
+            assert!(ours.decrypt(Nonce::from_slice(&nonce), Payload { msg: &bad, aad: &aad }).is_err());
+            assert!(theirs.decrypt(Nonce::from_slice(&nonce), Payload { msg: &bad, aad: &aad }).is_err());
+        }
     }
 
     #[test]

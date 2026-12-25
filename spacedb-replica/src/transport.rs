@@ -32,6 +32,14 @@ pub trait Transport {
     /// Return all frames that have arrived since the last call.
     fn drain(&self) -> Vec<Vec<u8>>;
 
+    /// [`drain`](Self::drain), appending the frames to `out` in the order
+    /// `drain` returns them, for a caller that keeps one inbox across calls:
+    /// a transport that hands frames over one at a time fills it without a
+    /// fresh `Vec` per call. The default appends what `drain` returns.
+    fn drain_into(&self, out: &mut Vec<Vec<u8>>) {
+        out.extend(self.drain());
+    }
+
     /// Whether the link to the peer is currently up. Used for honest freshness
     /// reporting (a partitioned link reads as `Partitioned`, not silently stale).
     /// Defaults to always-connected for transports that can't tell.
@@ -89,10 +97,14 @@ impl Transport for InProcessTransport {
 
     fn drain(&self) -> Vec<Vec<u8>> {
         let mut frames = Vec::new();
-        while let Ok(frame) = self.inbound.try_recv() {
-            frames.push(frame);
-        }
+        self.drain_into(&mut frames);
         frames
+    }
+
+    fn drain_into(&self, out: &mut Vec<Vec<u8>>) {
+        while let Ok(frame) = self.inbound.try_recv() {
+            out.push(frame);
+        }
     }
 
     fn is_connected(&self) -> bool {
@@ -118,4 +130,47 @@ pub fn connected_pair() -> (InProcessTransport, InProcessTransport, Link) {
         connected: Arc::clone(&connected),
     };
     (a, b, Link { connected })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Only the required methods: `drain_into` is the trait's default.
+    struct DrainOnly(InProcessTransport);
+
+    impl Transport for DrainOnly {
+        fn send(&self, frame: &[u8]) -> ReplicaResult<()> {
+            self.0.send(frame)
+        }
+
+        fn drain(&self) -> Vec<Vec<u8>> {
+            self.0.drain()
+        }
+    }
+
+    #[test]
+    fn drain_into_appends_what_drain_returns() {
+        let (a1, b1, _l1) = connected_pair();
+        let (a2, b2, _l2) = connected_pair();
+        let (a3, b3, _l3) = connected_pair();
+        let b3 = DrainOnly(b3);
+        for burst in 0..5u32 {
+            for i in 0..(burst * 9) {
+                let frame: Vec<u8> = (0..(i % 7)).map(|j| (i * 31 + j + burst) as u8).collect();
+                for a in [&a1, &a2, &a3] {
+                    a.send(&frame).unwrap();
+                }
+            }
+            let want = b1.drain();
+            // Appended after what the caller already holds, in order.
+            let mut got = vec![vec![0xEE]];
+            b2.drain_into(&mut got);
+            assert_eq!(got[0], vec![0xEE]);
+            assert_eq!(&got[1..], &want[..], "burst {burst}");
+            let mut got = Vec::new();
+            b3.drain_into(&mut got);
+            assert_eq!(got, want, "burst {burst}, default drain_into");
+        }
+    }
 }

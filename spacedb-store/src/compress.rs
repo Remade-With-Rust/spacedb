@@ -24,6 +24,7 @@
 use std::borrow::Cow;
 
 use rusty_zstd::{CompressOptions, DecompressOptions};
+use zeroize::Zeroize;
 
 use crate::error::{StoreError, StoreResult};
 
@@ -144,13 +145,29 @@ pub(crate) fn pack_value_in_place(row: &mut Vec<u8>, at: usize, policy: Compress
                     row.push(FORMAT_ZSTD);
                     row.extend_from_slice(&frame);
                 }
+                // The frame is the row's plaintext, compressed: it must not
+                // outlive the put. Emptied and wiped over its whole capacity
+                // (one memset; zeroizing the elements would be a volatile
+                // store per byte), and a buffer grown past `FRAME_KEEP` by one
+                // large row is given back rather than pinned for the thread's
+                // life.
+                frame.clear();
+                frame.spare_capacity_mut().zeroize();
+                if frame.capacity() > FRAME_KEEP {
+                    *frame = Vec::new();
+                }
             });
         }
     }
 }
 
+/// The largest frame buffer a thread keeps between rows; one grown past it
+/// (a single large row) is freed after that row.
+const FRAME_KEEP: usize = 64 * 1024;
+
 std::thread_local! {
     /// The compressed frame of the row being packed, reused across rows.
+    /// Empty and zeroed between rows (see `pack_value_in_place`).
     static FRAME: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
@@ -203,6 +220,61 @@ mod tests {
             let a = unpack_value(&packed).unwrap().into_owned();
             let b = unpack_value_into(&packed, &mut scratch).unwrap().to_vec();
             assert_eq!(a, b);
+        }
+    }
+
+    /// `pack_value_in_place` through the thread's frame buffer, then the
+    /// buffer as the next row will find it.
+    fn pack_in_place(plain: &[u8], policy: Compression) -> (Vec<u8>, usize, usize) {
+        let mut row = vec![0xEE; 3]; // bytes before the slot stay put
+        row.push(0); // the format byte's slot
+        row.extend_from_slice(plain);
+        pack_value_in_place(&mut row, 3, policy);
+        assert_eq!(&row[..3], &[0xEE; 3]);
+        let (len, cap) = FRAME.with(|f| {
+            let f = f.borrow();
+            (f.len(), f.capacity())
+        });
+        (row[3..].to_vec(), len, cap)
+    }
+
+    #[test]
+    fn the_frame_buffer_keeps_no_frame_and_no_peak_between_rows() {
+        // A compressible row: the frame it was packed through used to stay
+        // in the thread's buffer (its compressed plaintext) until the next
+        // compressed put on that thread.
+        let small = vec![b'z'; 2048];
+        let (packed, len, cap) = pack_in_place(&small, Compression::default());
+        assert_eq!(packed, pack_value(&small, Compression::default()));
+        assert_eq!(packed[0], FORMAT_ZSTD);
+        assert_eq!(len, 0, "the frame of the last row is still held");
+        assert!(cap <= FRAME_KEEP);
+        // One large compressible row: its compress-bound-sized buffer used to
+        // stay pinned for the thread's life.
+        let large = vec![b'a'; 1 << 20];
+        let (packed, len, cap) = pack_in_place(&large, Compression::default());
+        assert_eq!(packed, pack_value(&large, Compression::default()));
+        assert_eq!(len, 0);
+        assert!(cap <= FRAME_KEEP, "a {cap}-byte frame buffer is pinned");
+        // Incompressible and below-the-floor rows pack as before, too.
+        let mut state = 0x2545_F491_4F6C_DD1Du64;
+        let noise: Vec<u8> = (0..3000)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state >> 56) as u8
+            })
+            .collect();
+        for (plain, policy) in [
+            (&noise[..], Compression::default()),
+            (&small[..40], Compression::default()),
+            (&small[..], Compression::Off),
+            (&small[..], Compression::On { level: 1, min_len: 0 }),
+        ] {
+            let (packed, len, _) = pack_in_place(plain, policy);
+            assert_eq!(packed, pack_value(plain, policy));
+            assert_eq!(len, 0);
         }
     }
 

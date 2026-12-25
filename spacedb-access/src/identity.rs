@@ -89,11 +89,16 @@ impl Identity {
 /// Returns `false` (not an error) on any parse or verification failure — a bad
 /// signature is a [`Deny`](crate::Decision), not a system error.
 pub(crate) fn verify_sec1(public_sec1: &[u8], message: &[u8], sig_der: &[u8]) -> bool {
+    // The exact bytes of a recent success first: no hash at all.
+    if recently_verified(public_sec1, message, sig_der) {
+        return true;
+    }
     // One BLAKE3 over (key, message, signature). The audit log keys its entries
     // by the message DIGEST instead (it has one already); the two id spaces are
     // distinct by their length prefixes and never look each other up.
     let id = message_verification_id(public_sec1, message, sig_der);
     if already_verified(&id) {
+        remember_recent(public_sec1, message, sig_der);
         return true;
     }
     let ok = match parse_sec1(public_sec1) {
@@ -102,8 +107,92 @@ pub(crate) fn verify_sec1(public_sec1: &[u8], message: &[u8], sig_der: &[u8]) ->
     };
     if ok {
         remember_verified(id);
+        remember_recent(public_sec1, message, sig_der);
     }
     ok
+}
+
+// ─── recent verified triples ─────────────────────────────────────────────────
+//
+// A request path re-checks the same few capability signatures over and over,
+// and even a hit in the id set below pays a BLAKE3 of the whole triple (about
+// four compressions) to find out. So the last few triples that verified are
+// kept as their exact bytes, and a call matching one byte for byte is a success
+// with no hash: equality with bytes that verified is a stronger proof than an
+// equal BLAKE3 id. Only successes enter, a fixed number of slots each bounded
+// in size, overwritten round-robin; a miss falls through to the id set.
+
+/// Triples kept.
+const RECENT_SLOTS: usize = 8;
+/// A triple longer than this (key + message + signature) is not kept.
+const RECENT_MAX_BYTES: usize = 512;
+
+/// One verified triple: `bytes` is the key, then the message, then the
+/// signature.
+struct RecentTriple {
+    key_len: usize,
+    msg_len: usize,
+    bytes: Vec<u8>,
+}
+
+impl RecentTriple {
+    /// Exactly this triple: every length and every byte equal. The signature is
+    /// compared first, since it is what differs between two grants by one key.
+    fn is(&self, public_sec1: &[u8], message: &[u8], sig_der: &[u8]) -> bool {
+        let (key, rest) = self.bytes.split_at(self.key_len);
+        let (msg, sig) = rest.split_at(self.msg_len);
+        sig == sig_der && msg == message && key == public_sec1
+    }
+}
+
+struct Recent {
+    triples: Vec<RecentTriple>,
+    /// The slot the next success overwrites.
+    next: usize,
+}
+
+static RECENT: Mutex<Recent> = Mutex::new(Recent {
+    triples: Vec::new(),
+    next: 0,
+});
+
+fn recently_verified(public_sec1: &[u8], message: &[u8], sig_der: &[u8]) -> bool {
+    RECENT
+        .lock()
+        .map(|r| {
+            r.triples
+                .iter()
+                .any(|t| t.is(public_sec1, message, sig_der))
+        })
+        .unwrap_or(false)
+}
+
+fn remember_recent(public_sec1: &[u8], message: &[u8], sig_der: &[u8]) {
+    let total = public_sec1
+        .len()
+        .saturating_add(message.len())
+        .saturating_add(sig_der.len());
+    if total > RECENT_MAX_BYTES {
+        return;
+    }
+    if let Ok(mut r) = RECENT.lock() {
+        let at = r.next;
+        r.next = (at + 1) % RECENT_SLOTS;
+        if at == r.triples.len() {
+            r.triples.push(RecentTriple {
+                key_len: 0,
+                msg_len: 0,
+                bytes: Vec::with_capacity(total),
+            });
+        }
+        let t = &mut r.triples[at];
+        t.key_len = public_sec1.len();
+        t.msg_len = message.len();
+        t.bytes.clear();
+        t.bytes.extend_from_slice(public_sec1);
+        t.bytes.extend_from_slice(message);
+        t.bytes.extend_from_slice(sig_der);
+    }
 }
 
 // ─── verified-signature cache ────────────────────────────────────────────────
@@ -203,6 +292,64 @@ pub(crate) fn verify_with_key(key: &VerifyingKey, message: &[u8], sig_der: &[u8]
 #[cfg(test)]
 mod known_answer {
     use super::*;
+
+    /// The recent-triple front cache never changes a decision: over a signed
+    /// triple and every one-byte change, truncation and boundary shift of it
+    /// (moving a byte between key and message, or message and signature),
+    /// verify_sec1 agrees with a fresh parse and verify, asked twice and in
+    /// both orders, and a good triple stays good after many others pass by.
+    #[test]
+    fn recent_triples_match_a_fresh_verify() {
+        let key = SigningKey::from_bytes((&[9u8; 32]).into()).unwrap();
+        let pk = VerifyingKey::from(&key)
+            .to_encoded_point(true)
+            .as_bytes()
+            .to_vec();
+        fn fresh(k: &[u8], m: &[u8], s: &[u8]) -> bool {
+            parse_sec1(k).is_some_and(|key| verify_with_key(&key, m, s))
+        }
+        let mut cases: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> = Vec::new();
+        for n in 0..12u8 {
+            let msg: Vec<u8> = (0..40 + n).map(|i| i ^ n).collect();
+            let sig: Signature = key.sign(&msg);
+            let sig = sig.to_der().as_bytes().to_vec();
+            cases.push((pk.clone(), msg.clone(), sig.clone()));
+            for at in [0, 1, msg.len() / 2, msg.len() - 1] {
+                let mut m = msg.clone();
+                m[at] ^= 1;
+                cases.push((pk.clone(), m, sig.clone()));
+            }
+            for at in [0, 5, sig.len() - 1] {
+                let mut s = sig.clone();
+                s[at] ^= 0x80;
+                cases.push((pk.clone(), msg.clone(), s));
+            }
+            let mut k = pk.clone();
+            k[1] ^= 1;
+            cases.push((k, msg.clone(), sig.clone()));
+            // Boundary shifts: the same concatenated bytes, split differently.
+            let mut m = msg.clone();
+            m.insert(0, pk[pk.len() - 1]);
+            cases.push((pk[..pk.len() - 1].to_vec(), m, sig.clone()));
+            let mut m = msg.clone();
+            m.push(sig[0]);
+            cases.push((pk.clone(), m, sig[1..].to_vec()));
+            cases.push((pk.clone(), msg[..msg.len() - 1].to_vec(), sig.clone()));
+            cases.push((pk.clone(), msg.clone(), Vec::new()));
+        }
+        for _ in 0..2 {
+            for (k, m, s) in cases.iter().chain(cases.iter().rev()) {
+                assert_eq!(verify_sec1(k, m, s), fresh(k, m, s));
+            }
+        }
+        // A triple too long to keep still verifies (through the id set).
+        let long: Vec<u8> = vec![3u8; RECENT_MAX_BYTES];
+        let sig: Signature = key.sign(&long);
+        let sig = sig.to_der().as_bytes().to_vec();
+        assert!(verify_sec1(&pk, &long, &sig));
+        assert!(verify_sec1(&pk, &long, &sig));
+        assert!(!recently_verified(&pk, &long, &sig));
+    }
 
     /// RFC 6979 makes signing deterministic: this DER signature of a fixed
     /// message under a fixed key must never change, whatever the scalar

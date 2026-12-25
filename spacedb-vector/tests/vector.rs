@@ -243,3 +243,79 @@ fn remove_where_drops_matching_ids_and_keeps_lookups_right() {
     assert_eq!(idx.len(), 79);
     assert_eq!(idx.remove_where(|_| false), 0);
 }
+
+/// `(id, score bits)`: `Match`'s `PartialEq` says NaN != NaN, so tests that
+/// carry NaN scores compare the bits instead, every NaN as one (Rust leaves a
+/// NaN's sign and payload unspecified).
+fn id_bits(matches: &[Match]) -> Vec<(String, u32)> {
+    let canonical = |x: f32| if x.is_nan() { f32::NAN.to_bits() } else { x.to_bits() };
+    matches.iter().map(|m| (m.id.clone(), canonical(m.score))).collect()
+}
+
+/// The order `search` promises, stated independently: higher score first, a
+/// NaN below every number, then id.
+fn promised_order(a: &Match, b: &Match) -> std::cmp::Ordering {
+    match (a.score.is_nan(), b.score.is_nan()) {
+        (false, false) => b.score.partial_cmp(&a.score).unwrap(),
+        (x, y) => x.cmp(&y),
+    }
+    .then_with(|| a.id.cmp(&b.id))
+}
+
+/// A NaN score used to compare equal to every score, which made the ranking
+/// non-transitive: a(1.0) ~ b(NaN) ~ c(2.0) by id, so the full sort kept the
+/// insertion order and the top match was a, not c.
+#[test]
+fn a_nan_score_ranks_below_every_number() {
+    let mut idx = VectorIndex::new(1, Metric::Dot);
+    idx.insert("a", vec![1.0]).unwrap();
+    idx.insert("b", vec![f32::NAN]).unwrap();
+    idx.insert("c", vec![2.0]).unwrap();
+    assert_eq!(ids(&idx.search(&[1.0], 1).unwrap()), vec!["c"]);
+    assert_eq!(ids(&idx.search(&[1.0], 2).unwrap()), vec!["c", "a"]);
+    let all = idx.search(&[1.0], 3).unwrap();
+    assert_eq!(ids(&all), vec!["c", "a", "b"]);
+    assert!(all[2].score.is_nan());
+}
+
+/// Mixed NaN, infinite, signed-zero and finite scores over more entries than
+/// the sort's small-input path: one order, whatever order the entries were
+/// inserted in, for every k, and never a panic.
+#[test]
+fn mixed_nan_and_infinite_scores_rank_in_one_order_whatever_the_insertion_order() {
+    let values = [0.5f32, -2.0, f32::INFINITY, f32::NEG_INFINITY, f32::NAN, 0.0, -0.0];
+    let mut corpus = Vec::new();
+    for (i, x) in values.iter().enumerate() {
+        for (j, y) in values.iter().enumerate() {
+            corpus.push((format!("m{i}{j}"), vec![*x, *y]));
+        }
+    }
+    for metric in [Metric::Cosine, Metric::Dot, Metric::Euclidean] {
+        let mut forward = VectorIndex::new(2, metric);
+        let mut backward = VectorIndex::new(2, metric);
+        for (id, v) in &corpus {
+            forward.insert(id.clone(), v.clone()).unwrap();
+        }
+        for (id, v) in corpus.iter().rev() {
+            backward.insert(id.clone(), v.clone()).unwrap();
+        }
+        for query in [[1.0f32, 1.0], [f32::INFINITY, 1.0], [f32::NAN, 0.0], [0.0, 0.0]] {
+            let full = forward.search(&query, corpus.len()).unwrap();
+            assert_eq!(full.len(), corpus.len());
+            for pair in full.windows(2) {
+                assert_eq!(
+                    promised_order(&pair[0], &pair[1]),
+                    std::cmp::Ordering::Less,
+                    "{metric:?} {query:?}: {:?} then {:?}",
+                    pair[0],
+                    pair[1]
+                );
+            }
+            for k in 0..=corpus.len() + 1 {
+                let want = id_bits(&full[..k.min(full.len())]);
+                assert_eq!(id_bits(&forward.search(&query, k).unwrap()), want, "{metric:?} {query:?} k={k}");
+                assert_eq!(id_bits(&backward.search(&query, k).unwrap()), want, "{metric:?} {query:?} k={k}");
+            }
+        }
+    }
+}

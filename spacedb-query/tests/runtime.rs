@@ -119,3 +119,32 @@ fn a_module_missing_the_abi_is_rejected() {
     let err = rt.run(&module, b"x", &RunLimits::default()).unwrap_err();
     assert!(matches!(err, QueryError::MissingExport("alloc")), "got {err:?}");
 }
+
+/// A wrong workload hash handed to `run_prehashed` used to compile the given
+/// module and cache it under that hash, unchecked: every later `run` of the
+/// real module then executed the other one while its attestation named the
+/// real module. The claim is now checked before anything is cached.
+#[test]
+fn a_wrong_workload_hash_cannot_poison_the_module_cache() {
+    let rt = FunctionRuntime::new().unwrap();
+    let echo = wasm(ECHO_WAT);
+    let sum = wasm(SUM_WAT);
+    let echo_hash = *blake3::hash(&echo).as_bytes();
+    let limits = RunLimits::default();
+
+    // Claim the echo module's hash for the sum module's bytes: refused.
+    let err = rt.run_prehashed(&echo_hash, &sum, b"abc", None, &limits).unwrap_err();
+    assert!(matches!(err, QueryError::Compile(_)), "got {err:?}");
+
+    // The echo module still runs as itself, and says so.
+    let exec = rt.run(&echo, b"abc", &limits).unwrap();
+    assert_eq!(exec.output, b"abc");
+    assert_eq!(exec.run.workload_hash, echo_hash);
+
+    // A true claim runs exactly as `run` does, cached or not.
+    let sum_hash = *blake3::hash(&sum).as_bytes();
+    let claimed = rt.run_prehashed(&sum_hash, &sum, b"abc", None, &limits).unwrap();
+    let plain = rt.run(&sum, b"abc", &limits).unwrap();
+    assert_eq!(claimed.output, plain.output);
+    assert_eq!(claimed.run, plain.run);
+}

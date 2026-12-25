@@ -287,3 +287,48 @@ fn a_cached_verification_does_not_cover_a_tampered_copy() {
     }
     assert_eq!(authorize(&signed, &req, &dir, NOW, &no_revs()).unwrap(), Decision::Allow);
 }
+
+/// A held capability decides as `authorize` does under whichever directory it
+/// is handed. Verified under directory A after one publish, it must not take
+/// directory B, also after one publish, for A: B without the issuer is
+/// UnknownIssuer, B with another key under the issuer's DID is BadSignature.
+/// (Per-directory generations, each counting from 0, made both Allow.)
+#[test]
+fn held_capability_follows_the_directory_it_is_handed() {
+    let (owner, agent, a) = owner_and_agent();
+    let scope = Scope::Collection("notes".into());
+    let cap = Capability::grant(owner.did().clone(), agent.clone(), scope.clone(), Ops::READ)
+        .unwrap()
+        .with_expiry(FAR_FUTURE);
+    let signed = SignedCapability::sign(cap, &owner).unwrap();
+    let req = read_request(&agent, &scope);
+    let revs = no_revs();
+
+    let b = MemKeyDirectory::new();
+    b.publish(&Identity::generate("did:mata:someone-else").unwrap()).unwrap();
+    let mut held = HeldCapability::new(signed.clone());
+    assert_eq!(held.authorize(&req, &a, NOW, &revs).unwrap(), Decision::Allow);
+    assert_eq!(
+        authorize(&signed, &req, &b, NOW, &revs).unwrap(),
+        Decision::Deny(DenyReason::UnknownIssuer)
+    );
+    assert_eq!(
+        held.authorize(&req, &b, NOW, &revs).unwrap(),
+        Decision::Deny(DenyReason::UnknownIssuer)
+    );
+
+    let c = MemKeyDirectory::new();
+    c.publish(&Identity::generate(owner.did().clone()).unwrap()).unwrap();
+    let mut held = HeldCapability::new(signed.clone());
+    assert_eq!(held.authorize(&req, &a, NOW, &revs).unwrap(), Decision::Allow);
+    assert_eq!(
+        authorize(&signed, &req, &c, NOW, &revs).unwrap(),
+        Decision::Deny(DenyReason::BadSignature)
+    );
+    assert_eq!(
+        held.authorize(&req, &c, NOW, &revs).unwrap(),
+        Decision::Deny(DenyReason::BadSignature)
+    );
+    // Back on A, which still holds the owner's key: allowed again.
+    assert_eq!(held.authorize(&req, &a, NOW, &revs).unwrap(), Decision::Allow);
+}

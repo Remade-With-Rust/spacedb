@@ -45,7 +45,7 @@ installs a hardened, pure-Rust allocator by default:
 
 ```toml
 [dependencies]
-spacedb-sdk = "0.7"
+spacedb-sdk = "0.8"
 ```
 
 > **Writing a library rather than an application?** Add
@@ -149,7 +149,7 @@ An unconfigured node should be the hardened one, so this is opt-**out**:
 
 ```toml
 # Bring your own allocator (jemalloc, mimalloc, the system one, …)
-spacedb-sdk = { version = "0.7", default-features = false }
+spacedb-sdk = { version = "0.8", default-features = false }
 ```
 
 That genuinely removes `rusty_alloc` from the dependency graph — not merely from
@@ -159,14 +159,14 @@ API is re-exported either way.
 For the hardened node profile:
 
 ```toml
-spacedb-sdk = { version = "0.7", features = ["secure"] }
+spacedb-sdk = { version = "0.8", features = ["secure"] }
 ```
 
 ### Library authors: opt out
 
 ```toml
 [dependencies]
-spacedb-sdk = { version = "0.7", default-features = false }
+spacedb-sdk = { version = "0.8", default-features = false }
 ```
 
 This is a real Cargo behaviour, not a style preference. A program may contain
@@ -209,7 +209,7 @@ Each crate's README covers its own API, guarantees, and seams.
 
 ---
 
-## Status — Phase 1 complete (performance passes in 0.7.0, 0.7.2 and 0.7.3)
+## Status — Phase 1 complete (performance passes in 0.7.0, 0.7.2, 0.7.3 and 0.8.0)
 
 All eight milestones built, **fully tested on the native target, zero warnings**:
 
@@ -239,6 +239,53 @@ All eight milestones built, **fully tested on the native target, zero warnings**
   transit), rate-card pricing + agent budgets, a `Settlement` seam (a host plugs
   in `UsageClaim → Maestro → EarningRecord → Iron Bank`); the developer SDK above;
   and the operator console.
+
+## 0.8.0: performance pass and bug fixes
+
+A third instruction-count pass over the same fifteen drivers (callgrind, clock and randomness
+pinned, every driver's work counts unchanged):
+
+| driver | 0.7.6 | 0.8.0 | change |
+|---|---:|---:|---:|
+| `ir_console` | 45.7M | 34.5M | **-24.4%** |
+| `ir_txrange` | 7.4M | 5.8M | **-21.1%** |
+| `ir_vector` | 24.2M | 19.4M | **-19.6%** |
+| `ir_claims` | 14.3M | 12.7M | **-11.2%** |
+| `ir_batch` | 14.2M | 13.1M | **-8.0%** |
+| `ir_ops` | 29.6M | 28.4M | -4.0% |
+| `ir_durability` | 33.1M | 32.1M | -3.0% |
+| `ir_access` | 97.0M | 94.2M | -2.8% |
+| `ir_query` | 27.4M | 26.7M | -2.7% |
+| `ir_session` | 10.2M | 10.0M | -2.3% |
+| `ir_sdk` | 11.1M | 10.9M | -1.5% |
+| `ir_store` | 191.4M | 188.9M | -1.3% |
+| `ir_sim` | 1,634M | 1,616M | -1.1% |
+| `ir_crdt` | 130.5M | 129.5M | -0.8% |
+| `ir_redb` | 330.5M | 328.5M | -0.6% |
+
+No public item was removed or changed. It is a minor release because these fixes change results
+a caller can see:
+
+- `spacedb-crdt`: text indices and `text_len` count characters, as documented (they counted
+  UTF-8 bytes; ASCII text is unchanged). Counter arithmetic wraps instead of panicking on
+  overflow (release builds already wrapped). `text_remove` past the end clamps. A field name
+  holding the separator no longer feeds another field's counter.
+- `spacedb-sdk`: strong-tier unique keys escape `/` and `\` in collection and field names, so
+  two fields never share a key (names without either character key exactly as before).
+- `spacedb-vector`: a NaN score ranks below every number.
+- `spacedb-store`: `MemEngine` answers a reversed range with no rows instead of panicking;
+  AES key schedules and GHASH keys are wiped on drop; the compressor's thread buffer keeps no
+  frame after use.
+- `spacedb-access`: a held capability no longer allows under a directory it never checked.
+- `spacedb-durability`: reclaim no longer deletes a placed copy of identical shards; health and
+  repair refuse a manifest of the wrong shape.
+- `spacedb-query`: a negative guest pointer traps instead of panicking the host; a wrong workload
+  hash cannot poison the module cache.
+
+**Stored data is unchanged in both directions.** A store, saved documents, sync updates and
+erasure shards written by 0.7.6 open in 0.8.0, and what 0.8.0 writes opens in 0.7.6 (so a
+service can roll back). This is checked by a tool built against both releases, plus a 0.7.6
+fixture under `spacedb-crdt` and `spacedb-durability`'s tests.
 
 ## Performance (0.7.3)
 

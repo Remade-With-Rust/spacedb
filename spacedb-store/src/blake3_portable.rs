@@ -46,9 +46,13 @@ fn g(s: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize, x: u32, y: u32) 
     s[b] = (s[b] ^ s[c]).rotate_right(7);
 }
 
+/// One round. `R` is a constant, so the schedule is constant offsets into `m`
+/// with no bounds checks, as in the `blake3` crate's own portable code; a
+/// runtime round index made every round load its 16 schedule entries and check
+/// each one before it could use a message word.
 #[inline(always)]
-fn round(s: &mut [u32; 16], m: &[u32; 16], r: usize) {
-    let k = &MSG_SCHEDULE[r];
+fn round<const R: usize>(s: &mut [u32; 16], m: &[u32; 16]) {
+    let k = &MSG_SCHEDULE[R];
     g(s, 0, 4, 8, 12, m[k[0]], m[k[1]]);
     g(s, 1, 5, 9, 13, m[k[2]], m[k[3]]);
     g(s, 2, 6, 10, 14, m[k[4]], m[k[5]]);
@@ -79,9 +83,13 @@ fn compress(cv: &[u32; 8], m: &[u32; 16], counter: u64, block_len: u32, flags: u
         block_len,
         flags,
     ];
-    for r in 0..7 {
-        round(&mut s, m, r);
-    }
+    round::<0>(&mut s, m);
+    round::<1>(&mut s, m);
+    round::<2>(&mut s, m);
+    round::<3>(&mut s, m);
+    round::<4>(&mut s, m);
+    round::<5>(&mut s, m);
+    round::<6>(&mut s, m);
     let mut out = [0u32; 8];
     for i in 0..8 {
         out[i] = s[i] ^ s[i + 8];
@@ -187,26 +195,27 @@ impl ChunkState {
 /// An incremental BLAKE3 hasher (hash mode, 32-byte output).
 pub(crate) struct Hasher {
     chunk: ChunkState,
-    // 54 entries cover 2^64 bytes of input.
-    stack: [[u32; 8]; 54],
-    stack_len: usize,
+    // The chaining values of completed subtrees, at most 54 (2^64 bytes of
+    // input). Empty, and never allocated, for an input of one chunk (1 KiB) or
+    // less, which is most of them: a fixed array of 54 was zeroed (1,728 bytes)
+    // on every hash.
+    stack: Vec<[u32; 8]>,
 }
 
 impl Hasher {
     pub(crate) fn new() -> Self {
-        Self { chunk: ChunkState::new(0), stack: [[0; 8]; 54], stack_len: 0 }
+        Self { chunk: ChunkState::new(0), stack: Vec::new() }
     }
 
     fn add_chunk_cv(&mut self, mut cv: [u32; 8], mut total_chunks: u64) {
         // Each trailing zero bit of the chunk count is a completed subtree whose
         // left half is on the stack.
         while total_chunks & 1 == 0 {
-            self.stack_len -= 1;
-            cv = parent_output(&self.stack[self.stack_len], &cv).chaining_value();
+            let left = self.stack.pop().expect("a completed subtree's left half is on the stack");
+            cv = parent_output(&left, &cv).chaining_value();
             total_chunks >>= 1;
         }
-        self.stack[self.stack_len] = cv;
-        self.stack_len += 1;
+        self.stack.push(cv);
     }
 
     pub(crate) fn update(&mut self, mut input: &[u8]) -> &mut Self {
@@ -226,10 +235,8 @@ impl Hasher {
 
     pub(crate) fn finalize(&self) -> [u8; OUT_LEN] {
         let mut output = self.chunk.output();
-        let mut i = self.stack_len;
-        while i > 0 {
-            i -= 1;
-            output = parent_output(&self.stack[i], &output.chaining_value());
+        for left in self.stack.iter().rev() {
+            output = parent_output(left, &output.chaining_value());
         }
         output.root_hash()
     }

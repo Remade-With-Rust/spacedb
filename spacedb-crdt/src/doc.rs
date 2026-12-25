@@ -37,17 +37,17 @@
 //! reuses its actor id as its client id writes over clocks its own imported
 //! blocks already hold. See [`CrdtDoc::new`].
 
-use std::borrow::Cow;
 use std::fmt::{self, Write as _};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde::{de::DeserializeOwned, Serialize};
+use yrs::encoding::write::Write as _;
 use yrs::updates::decoder::Decode;
 use yrs::updates::encoder::Encode;
 use yrs::{
-    Any, Array, Doc, GetString, Map, MapRef, Out, ReadTxn, StateVector, Text, Transact,
-    TransactionMut, Update, WriteTxn,
+    Any, Array, ArrayRef, Doc, GetString, Map, MapRef, Out, ReadTxn, StateVector, Text, TextRef,
+    Transact, TransactionMut, Update, WriteTxn,
 };
 
 use crate::error::{CrdtError, CrdtResult};
@@ -69,6 +69,84 @@ fn with_text<R, T: ReadTxn>(out: Out, txn: &T, f: impl FnOnce(&str) -> R) -> R {
         Out::Any(Any::String(s)) => f(&s),
         other => f(&other.to_string(txn)),
     }
+}
+
+thread_local! {
+    /// The buffer [`register_json`] serializes into, kept per thread.
+    static REGISTER_JSON: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// A register buffer that grew past this is not kept.
+const REGISTER_JSON_KEEP_MAX: usize = 64 * 1024;
+
+/// `serde_json::to_string(value)` as the `Arc<str>` the map stores it in.
+/// `to_string` is `to_writer` into a fresh `Vec` (then `String`), and the map
+/// copied that `String` into a new `Arc<str>` and freed it; this writes into
+/// one reused per-thread buffer and makes only the `Arc`. Same bytes, same
+/// error (the same serializer runs; a `Vec` writer cannot fail). If the buffer
+/// is busy (a `Serialize` impl writing a register) or gone (thread teardown),
+/// it is `to_string` as before.
+fn register_json<T: Serialize>(value: &T) -> serde_json::Result<Arc<str>> {
+    let reused = REGISTER_JSON.try_with(|buf| {
+        let mut buf = buf.try_borrow_mut().ok()?;
+        buf.clear();
+        let result = match serde_json::to_writer(&mut *buf, value) {
+            Ok(()) => std::str::from_utf8(&buf).ok().map(|json| Ok(Arc::<str>::from(json))),
+            Err(e) => Some(Err(e)),
+        };
+        if buf.capacity() > REGISTER_JSON_KEEP_MAX {
+            *buf = Vec::new();
+        }
+        result
+    });
+    match reused {
+        Ok(Some(result)) => result,
+        _ => serde_json::to_string(value).map(Arc::<str>::from),
+    }
+}
+
+/// A set of owned strings [`add_member_text`] adds to.
+trait MemberSet {
+    fn has(&self, s: &str) -> bool;
+    fn add(&mut self, s: String);
+}
+
+impl MemberSet for std::collections::HashSet<String> {
+    #[inline]
+    fn has(&self, s: &str) -> bool {
+        self.contains(s)
+    }
+
+    #[inline]
+    fn add(&mut self, s: String) {
+        self.insert(s);
+    }
+}
+
+impl MemberSet for std::collections::BTreeSet<String> {
+    #[inline]
+    fn has(&self, s: &str) -> bool {
+        self.contains(s)
+    }
+
+    #[inline]
+    fn add(&mut self, s: String) {
+        self.insert(s);
+    }
+}
+
+/// `members.insert(out.to_string(txn))`, borrowing the element's text: an
+/// element already in the set (most of an add-log's entries are repeats) is
+/// a lookup, not a formatted copy that the set then drops. A string's
+/// `to_string` is its `Display`, `f.write_str(value)`, so `to_owned` is the
+/// same `String`; anything else still goes through `to_string`.
+#[inline]
+fn add_member_text<S: MemberSet, T: ReadTxn>(members: &mut S, out: Out, txn: &T) {
+    with_text(out, txn, |s| {
+        if !members.has(s) {
+            members.add(s.to_owned());
+        }
+    });
 }
 
 /// A short string formatted into a fixed stack buffer - writing past `N` bytes
@@ -164,12 +242,21 @@ enum Name {
 }
 
 impl Name {
-    fn new(args: fmt::Arguments<'_>) -> Self {
+    /// `prefix<SEP>field`: the bytes `format!("{prefix}{SEP}{field}")` makes,
+    /// copied in directly. The formatter's `{SEP}` is `write_char` and its
+    /// `{field}` (no width, no precision) is `write_str`, so this is the same
+    /// string without `fmt::write`.
+    #[inline]
+    fn root(prefix: &str, field: &str) -> Self {
         let mut s = StackStr::new();
-        if s.write_fmt(args).is_ok() {
+        if s.write_str(prefix).is_ok() && s.write_char(SEP).is_ok() && s.write_str(field).is_ok() {
             Name::Stack(s)
         } else {
-            Name::Heap(fmt::format(args))
+            let mut heap = String::with_capacity(prefix.len() + SEP.len_utf8() + field.len());
+            heap.push_str(prefix);
+            heap.push(SEP);
+            heap.push_str(field);
+            Name::Heap(heap)
         }
     }
 
@@ -221,10 +308,43 @@ pub struct CrdtDoc {
     /// each encode). Anti-entropy rounds between converged replicas ask the
     /// same question again and again.
     delta_memo: Mutex<Option<(u64, Vec<u8>, Vec<u8>)>>,
+    /// What this document resolved for its hottest fields, kept so the next
+    /// write to the same field skips resolving it again; see [`Handles`].
+    handles: Mutex<Handles>,
 }
 
 /// Deltas longer than this are not remembered (one buffer per document).
 const DELTA_MEMO_MAX: usize = 256 * 1024;
+
+/// How many fields of each kind [`Handles`] remembers. A field past it is
+/// resolved on every call, exactly as before.
+const HANDLE_SLOTS: usize = 8;
+
+/// Per-field values that depend only on the field name (and the document's
+/// fixed actor id), resolved on a field's first write and reused after it.
+/// Entries are only ever added, never changed, so a hit is the value a fresh
+/// resolution would produce.
+#[derive(Default)]
+struct Handles {
+    /// `(field, counter_key(field, actor))`. yrs keeps a map key as an
+    /// `Arc<str>` and makes a new one from a `&str` on every insert; handing
+    /// it this one is the same key bytes without the allocation and copy (yrs
+    /// compares keys only by value), and without rebuilding the key.
+    counter_keys: Vec<(Box<str>, Arc<str>)>,
+    /// `(field, root text "text<SEP>field")`. A root type lives as long as
+    /// its document (yrs never removes one from the store), so the handle a
+    /// write resolved is the one every later lookup returns. Filled only by
+    /// the creating lookup, which also settles the root's type.
+    texts: Vec<(Box<str>, TextRef)>,
+    /// `(field, root array "set<SEP>field")`, as `texts`.
+    sets: Vec<(Box<str>, ArrayRef)>,
+}
+
+/// The entry for `field` in a [`Handles`] list.
+#[inline]
+fn handle_for<'a, H>(slots: &'a [(Box<str>, H)], field: &str) -> Option<&'a H> {
+    slots.iter().find(|(f, _)| &**f == field).map(|(_, h)| h)
+}
 
 /// How many counter fields the read memo remembers.
 const COUNTER_MEMO_SLOTS: usize = 4;
@@ -270,11 +390,50 @@ impl CrdtDoc {
         // `actor_id` is still the replica's identity and still what counter
         // subtotals are keyed by - see `counter_key` - so provenance and the
         // "two replicas must not share an actor id" invariant are unchanged.
-        let doc = Doc::new();
+        Self::from_doc(Doc::new(), actor_id, log_local_updates)
+    }
+
+    /// [`with_update_log`](Self::with_update_log) on a `Doc` the caller made
+    /// (see there for why it must be a fresh one).
+    #[inline]
+    pub(crate) fn from_doc(doc: Doc, actor_id: u64, log_local_updates: bool) -> Self {
         // Create the root field map before attaching the observer, so its
         // one-time creation isn't counted as a content change.
         let fields = doc.transact_mut().get_or_insert_map(FIELDS_MAP);
+        Self::assemble(doc, fields, actor_id, log_local_updates)
+    }
 
+    /// A logged document on the fresh `doc` with the update `state` merged
+    /// in: [`from_doc`](Self::from_doc) and then
+    /// [`apply_update`](Self::apply_update), in ONE yrs transaction instead of
+    /// two. Creating the root map writes no block, deletes nothing and does
+    /// not move the state vector, so the merged state, the revision (bumped
+    /// once if the update changed anything) and the empty update log are
+    /// what the two transactions left; the errors are the same, in the same
+    /// order (decode, then apply).
+    pub(crate) fn from_doc_with_state(doc: Doc, actor_id: u64, state: &[u8]) -> CrdtResult<Self> {
+        let (fields, changed) = {
+            let mut txn = doc.transact_mut();
+            let fields = txn.get_or_insert_map(FIELDS_MAP);
+            let update = Update::decode_v1(state)
+                .map_err(|e| CrdtError::DecodeUpdate(e.to_string()))?;
+            txn.apply_update(update)
+                .map_err(|e| CrdtError::ApplyUpdate(e.to_string()))?;
+            // `finish`'s test, for a remote integration (never logged).
+            txn.commit();
+            let unchanged =
+                txn.delete_set().is_empty() && txn.after_state() == txn.before_state();
+            (fields, !unchanged)
+        };
+        let this = Self::assemble(doc, fields, actor_id, true);
+        if changed {
+            this.revision.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(this)
+    }
+
+    #[inline]
+    fn assemble(doc: Doc, fields: MapRef, actor_id: u64, log_local_updates: bool) -> Self {
         // No yrs observer. Every transaction on this document is opened by a
         // method of this type, and each of them ends in `finish`, which does
         // what the transaction-cleanup observer used to: the "anything
@@ -295,6 +454,7 @@ impl CrdtDoc {
             counter_memo: Mutex::new(Vec::new()),
             set_memo: Mutex::new(None),
             delta_memo: Mutex::new(None),
+            handles: Mutex::new(Handles::default()),
         }
     }
 
@@ -378,11 +538,11 @@ impl CrdtDoc {
         field: &str,
         value: &T,
     ) -> CrdtResult<()> {
-        let json = serde_json::to_string(value).map_err(|source| CrdtError::ValueCodec {
+        let json = register_json(value).map_err(|source| CrdtError::ValueCodec {
             field: field.to_string(),
             source,
         })?;
-        self.fields.insert(txn, field, json);
+        self.fields.insert(txn, field, Any::String(json));
         Ok(())
     }
 
@@ -463,21 +623,47 @@ impl CrdtDoc {
     // so it is inlined into both rather than paying a frame at each.
     #[inline(always)]
     fn increment_in(&self, txn: &mut TransactionMut, field: &str, delta: i64) {
-        let mut on_stack = StackStr::<96>::new();
-        let key: Cow<str> = if on_stack.push_counter_key(field, self.actor).is_ok() {
-            Cow::Borrowed(on_stack.as_str())
-        } else {
-            Cow::Owned(Self::counter_key(field, self.actor))
-        };
+        let key = self.counter_key_handle(field);
         let current: i64 = match self.fields.get(txn, &key) {
             Some(out) => with_text(out, txn, |s| s.parse().unwrap_or(0)),
             None => 0,
         };
         // Stored as a decimal string (everything in the map is a string), so the
         // value codec stays uniform with registers. An i64 is at most 20 digits.
+        // Two's-complement wrapping, as `counter` sums: see `sum_counter`.
         let mut value = StackStr::<24>::new();
-        value.push_i64(current + delta).expect("an i64 fits in 24 bytes");
-        self.fields.insert(txn, &*key, value.as_str());
+        value.push_i64(current.wrapping_add(delta)).expect("an i64 fits in 24 bytes");
+        // The key is moved in: yrs takes it as the item's own `Arc<str>`.
+        self.fields.insert(txn, key, value.as_str());
+    }
+
+    /// This replica's subtotal key for counter `field`
+    /// ([`counter_key`](Self::counter_key)'s bytes), shared from
+    /// [`Handles`] once the field has been written.
+    #[inline]
+    fn counter_key_handle(&self, field: &str) -> Arc<str> {
+        let mut handles = self.handles.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(key) = handle_for(&handles.counter_keys, field) {
+            return Arc::clone(key);
+        }
+        self.counter_key_miss(&mut handles.counter_keys, field)
+    }
+
+    /// Build the key as the increment always did (on the stack, else through
+    /// the formatter) and remember it while there is room.
+    #[cold]
+    #[inline(never)]
+    fn counter_key_miss(&self, slots: &mut Vec<(Box<str>, Arc<str>)>, field: &str) -> Arc<str> {
+        let mut on_stack = StackStr::<96>::new();
+        let key: Arc<str> = if on_stack.push_counter_key(field, self.actor).is_ok() {
+            Arc::from(on_stack.as_str())
+        } else {
+            Arc::from(Self::counter_key(field, self.actor))
+        };
+        if slots.len() < HANDLE_SLOTS {
+            slots.push((field.into(), Arc::clone(&key)));
+        }
+        key
     }
 
     /// The current value of a PN-counter field: the sum of every actor's subtotal.
@@ -506,26 +692,32 @@ impl CrdtDoc {
     }
 
     /// The walk behind [`counter`](Self::counter): every subtotal under the field's prefix.
+    ///
+    /// Summed with two's-complement wrapping, which is what a release build's
+    /// `+` already did. A checked sum panicked in any build with overflow
+    /// checks, and any peer can write a subtotal near `i64::MAX`; wrapping
+    /// addition is also associative, so every replica gets the same total
+    /// whatever order its map yields the subtotals in.
     fn sum_counter(&self, field: &str) -> i64 {
         let prefix = Self::counter_prefix(field);
         let txn = self.doc.transact();
         self.fields
             .iter(&txn)
-            .filter(|(k, _)| k.starts_with(&prefix))
+            .filter(|(k, _)| is_subtotal_key(k, &prefix))
             .map(|(_, v)| with_text(v, &txn, |s| s.parse::<i64>().unwrap_or(0)))
-            .sum()
+            .fold(0i64, i64::wrapping_add)
     }
 
     // ─── Y.Text (collaborative sequence) ─────────────────────────────────────
 
     fn text_name(field: &str) -> Name {
-        Name::new(format_args!("text{SEP}{field}"))
+        Name::root("text", field)
     }
 
     /// Append `content` to a collaborative text field.
     pub fn text_push(&self, field: &str, content: &str) {
         let mut txn = self.doc.transact_mut();
-        Self::text_push_in(&mut txn, field, content);
+        self.text_push_in(&mut txn, field, content);
         if content.is_empty() {
             self.finish(&mut txn, true);
         } else {
@@ -536,32 +728,96 @@ impl CrdtDoc {
     // The body of the per-op method and of its batch twin; one caller is hot,
     // so it is inlined into both rather than paying a frame at each.
     #[inline(always)]
-    fn text_push_in(txn: &mut TransactionMut, field: &str, content: &str) {
-        let text = txn.get_or_insert_text(Self::text_name(field).as_str());
+    fn text_push_in(&self, txn: &mut TransactionMut, field: &str, content: &str) {
+        let text = self.text_root(txn, field);
         text.push(txn, content);
     }
 
+    /// `txn.get_or_insert_text(text_name(field))`, served from [`Handles`]
+    /// once this document has resolved it.
+    #[inline]
+    fn text_root(&self, txn: &mut TransactionMut, field: &str) -> TextRef {
+        let mut handles = self.handles.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(text) = handle_for(&handles.texts, field) {
+            return text.clone();
+        }
+        Self::text_root_miss(&mut handles.texts, txn, field)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn text_root_miss(
+        slots: &mut Vec<(Box<str>, TextRef)>,
+        txn: &mut TransactionMut,
+        field: &str,
+    ) -> TextRef {
+        let text = txn.get_or_insert_text(Self::text_name(field).as_str());
+        if slots.len() < HANDLE_SLOTS {
+            slots.push((field.into(), text.clone()));
+        }
+        text
+    }
+
+    /// `txn.get_text(text_name(field))`: a handle a write resolved, else the
+    /// lookup itself. A read never fills [`Handles`]: a root that exists only
+    /// because a remote update named it has no settled type yet, and the
+    /// creating lookup that settles it must still run on its first write.
+    fn text_root_get<T: ReadTxn>(&self, txn: &T, field: &str) -> Option<TextRef> {
+        let handles = self.handles.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(text) = handle_for(&handles.texts, field) {
+            return Some(text.clone());
+        }
+        drop(handles);
+        txn.get_text(Self::text_name(field).as_str())
+    }
+
     /// Insert `content` at character `index` in a collaborative text field.
+    /// An `index` past the end appends.
     pub fn text_insert(&self, field: &str, index: u32, content: &str) {
         let mut txn = self.doc.transact_mut();
-        let text = txn.get_or_insert_text(Self::text_name(field).as_str());
-        text.insert(&mut txn, index, content);
+        let text = self.text_root(&mut txn, field);
+        // yrs addresses this document's text in UTF-8 bytes; see `char_to_byte`.
+        let at = if index == 0 {
+            0
+        } else {
+            char_to_byte(&text.get_string(&txn), index)
+        };
+        text.insert(&mut txn, at, content);
         self.finish(&mut txn, true);
     }
 
     /// Remove `len` characters starting at `index` from a collaborative text
     /// field. The removed run becomes a tombstone (yrs handles convergence).
+    /// A range that runs past the end removes what is there: an index read
+    /// before a concurrent removal arrived may no longer be in range.
     pub fn text_remove(&self, field: &str, index: u32, len: u32) {
         let mut txn = self.doc.transact_mut();
-        let text = txn.get_or_insert_text(Self::text_name(field).as_str());
-        text.remove_range(&mut txn, index, len);
+        let text = self.text_root(&mut txn, field);
+        // yrs panics on a range past the end (after deleting what it could,
+        // inside the transaction): clamp it to the text first. An in-range
+        // call passes the same index and length as before.
+        let have = text.len(&txn);
+        let s = text.get_string(&txn);
+        let (start, len) = if s.is_ascii() {
+            // A character is a byte: yrs's units already.
+            let start = index.min(have);
+            (start, len.min(have - start))
+        } else {
+            // Clamp in characters, then address the run in bytes.
+            let chars = have - continuation_bytes(&s);
+            let start = index.min(chars);
+            let end = start + len.min(chars - start);
+            let from = char_to_byte(&s, start);
+            (from, char_to_byte(&s, end) - from)
+        };
+        text.remove_range(&mut txn, start, len);
         self.finish(&mut txn, true);
     }
 
     /// The current contents of a collaborative text field (empty if never set).
     pub fn text(&self, field: &str) -> String {
         let txn = self.doc.transact();
-        match txn.get_text(Self::text_name(field).as_str()) {
+        match self.text_root_get(&txn, field) {
             Some(t) => t.get_string(&txn),
             None => String::new(),
         }
@@ -570,8 +826,10 @@ impl CrdtDoc {
     /// The character length of a collaborative text field.
     pub fn text_len(&self, field: &str) -> u32 {
         let txn = self.doc.transact();
-        txn.get_text(Self::text_name(field).as_str())
-            .map(|t| t.len(&txn))
+        self.text_root_get(&txn, field)
+            // yrs's length is in UTF-8 bytes: a character's continuation
+            // bytes are not characters.
+            .map(|t| t.len(&txn) - continuation_bytes(&t.get_string(&txn)))
             .unwrap_or(0)
     }
 
@@ -584,30 +842,65 @@ impl CrdtDoc {
     // removed occurrences are yrs's job.
 
     fn set_name(field: &str) -> Name {
-        Name::new(format_args!("set{SEP}{field}"))
+        Name::root("set", field)
     }
 
     /// Add `element` to an OR-Set field.
     pub fn set_add(&self, field: &str, element: &str) {
         let mut txn = self.doc.transact_mut();
-        Self::set_add_in(&mut txn, field, element);
+        self.set_add_in(&mut txn, field, element);
         self.finish_changed(&mut txn);
     }
 
     // The body of the per-op method and of its batch twin; one caller is hot,
     // so it is inlined into both rather than paying a frame at each.
     #[inline(always)]
-    fn set_add_in(txn: &mut TransactionMut, field: &str, element: &str) {
-        let arr = txn.get_or_insert_array(Self::set_name(field).as_str());
+    fn set_add_in(&self, txn: &mut TransactionMut, field: &str, element: &str) {
+        let arr = self.set_root(txn, field);
         // `&str` becomes the same `Any::String` a `String` would, minus the copy.
         arr.push_back(txn, element);
+    }
+
+    /// `txn.get_or_insert_array(set_name(field))`, served from [`Handles`]
+    /// once this document has resolved it.
+    #[inline]
+    fn set_root(&self, txn: &mut TransactionMut, field: &str) -> ArrayRef {
+        let mut handles = self.handles.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(arr) = handle_for(&handles.sets, field) {
+            return arr.clone();
+        }
+        Self::set_root_miss(&mut handles.sets, txn, field)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn set_root_miss(
+        slots: &mut Vec<(Box<str>, ArrayRef)>,
+        txn: &mut TransactionMut,
+        field: &str,
+    ) -> ArrayRef {
+        let arr = txn.get_or_insert_array(Self::set_name(field).as_str());
+        if slots.len() < HANDLE_SLOTS {
+            slots.push((field.into(), arr.clone()));
+        }
+        arr
+    }
+
+    /// `txn.get_array(set_name(field))`, as [`text_root_get`](Self::text_root_get).
+    fn set_root_get<T: ReadTxn>(&self, txn: &T, field: &str) -> Option<ArrayRef> {
+        let handles = self.handles.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(arr) = handle_for(&handles.sets, field) {
+            return Some(arr.clone());
+        }
+        drop(handles);
+        txn.get_array(Self::set_name(field).as_str())
     }
 
     /// Remove every currently-observed occurrence of `element` from an OR-Set
     /// field. A concurrent add this replica hasn't seen survives (add-wins).
     pub fn set_remove(&self, field: &str, element: &str) {
         let mut txn = self.doc.transact_mut();
-        let arr = txn.get_or_insert_array(Self::set_name(field).as_str());
+        let arr = self.set_root(&mut txn, field);
         // Collect matching indices, then delete from the back so earlier indices
         // stay valid as we remove.
         let mut matches = Vec::new();
@@ -630,10 +923,10 @@ impl CrdtDoc {
             Some((at, f, members)) if *at == revision && f == field => members.contains(element),
             _ => {
                 let txn = self.doc.transact();
-                let mut members = std::collections::HashSet::new();
-                if let Some(arr) = txn.get_array(Self::set_name(field).as_str()) {
+                let mut members = std::collections::HashSet::<String>::new();
+                if let Some(arr) = self.set_root_get(&txn, field) {
                     for out in arr.iter(&txn) {
-                        members.insert(out.to_string(&txn));
+                        add_member_text(&mut members, out, &txn);
                     }
                 }
                 let present = members.contains(element);
@@ -646,10 +939,10 @@ impl CrdtDoc {
     /// The members of an OR-Set field, deduplicated and sorted.
     pub fn set_members(&self, field: &str) -> Vec<String> {
         let txn = self.doc.transact();
-        let mut members = std::collections::BTreeSet::new();
-        if let Some(arr) = txn.get_array(Self::set_name(field).as_str()) {
+        let mut members = std::collections::BTreeSet::<String>::new();
+        if let Some(arr) = self.set_root_get(&txn, field) {
             for out in arr.iter(&txn) {
-                members.insert(out.to_string(&txn));
+                add_member_text(&mut members, out, &txn);
             }
         }
         members.into_iter().collect()
@@ -723,9 +1016,18 @@ impl CrdtDoc {
         let mut cache = self.sv_cache.lock().unwrap_or_else(|p| p.into_inner());
         let sv = match &mut *cache {
             Some((at, sv)) if *at == revision => sv,
-            slot => &slot.insert((revision, self.doc.transact().state_vector().encode_v1())).1,
+            slot => {
+                // Re-encoded into the cached buffer: `encode_v1` would make a
+                // fresh 1 KiB encoder buffer and the old one would be freed.
+                let vector = self.doc.transact().state_vector();
+                let (at, buf) = slot.get_or_insert_with(|| (revision, Vec::new()));
+                *at = revision;
+                buf.clear();
+                write_state_vector(&vector, buf);
+                buf
+            }
         };
-        f(sv)
+        f(&*sv)
     }
 
     /// Encode the updates this document has that a peer at `their_state_vector`
@@ -838,22 +1140,76 @@ impl Batch<'_> {
 
     /// [`CrdtDoc::text_push`] inside the batch.
     pub fn text_push(&mut self, field: &str, content: &str) {
-        CrdtDoc::text_push_in(&mut self.txn, field, content);
+        self.doc.text_push_in(&mut self.txn, field, content);
     }
 
     /// [`CrdtDoc::set_add`] inside the batch.
     pub fn set_add(&mut self, field: &str, element: &str) {
-        CrdtDoc::set_add_in(&mut self.txn, field, element);
+        self.doc.set_add_in(&mut self.txn, field, element);
     }
 }
 
-/// How many operations `peer` has that `mine` lacks.
+/// Append `vector.encode_v1()`'s bytes to `out`. That is `StateVector::encode`
+/// (yrs `state_vector.rs`) driving an `EncoderV1`, whose writes forward to its
+/// `Vec`: the count, then each `(client, clock)` in the map's own iteration
+/// order, through the same varint writers - minus the encoder's 1 KiB buffer.
+fn write_state_vector(vector: &StateVector, out: &mut Vec<u8>) {
+    out.write_var(vector.len());
+    for (&client, &clock) in vector.iter() {
+        out.write_var(client);
+        out.write_var(clock);
+    }
+}
+
+/// Whether map key `key` is a subtotal of the counter whose
+/// [`counter_prefix`](CrdtDoc::counter_prefix) is `prefix`: the prefix
+/// followed by an actor id, which is only ever decimal digits. A bare prefix
+/// test also took the subtotals of any field named `<field>\u{1}...`
+/// (`"a\u{1}b"`'s keys start with `"a"`'s prefix), because nothing keeps
+/// the separator out of field names.
+fn is_subtotal_key(key: &str, prefix: &str) -> bool {
+    match key.strip_prefix(prefix) {
+        Some(actor) => !actor.is_empty() && actor.bytes().all(|b| b.is_ascii_digit()),
+        None => false,
+    }
+}
+
+/// The byte offset of character `chars` in `s`: the units yrs addresses this
+/// document's text in (`Doc::new` keeps yrs's default `OffsetKind::Bytes`),
+/// where this crate's text API counts characters. A byte offset inside a
+/// multi-byte character made yrs panic (a `u32` underflow splitting it).
+///
+/// ASCII text is returned as given: a character is a byte. Past the end it is
+/// as many bytes past `s.len()` as `chars` is characters past the end, so yrs
+/// sees an out-of-range index exactly when the caller passed one.
+fn char_to_byte(s: &str, chars: u32) -> u32 {
+    if s.is_ascii() {
+        return chars;
+    }
+    let mut seen = 0u32;
+    for (at, _) in s.char_indices() {
+        if seen == chars {
+            return at as u32;
+        }
+        seen += 1;
+    }
+    (s.len() as u32).saturating_add(chars - seen)
+}
+
+/// How many more UTF-8 bytes than characters `s` has.
+fn continuation_bytes(s: &str) -> u32 {
+    (s.len() - s.chars().count()) as u32
+}
+
+/// How many operations `peer` has that `mine` lacks. Saturating: the peer's
+/// clocks come off the wire, and on a 32-bit target two clients near
+/// `u32::MAX` overflow a `usize` (a 64-bit sum of `u32` gaps cannot).
 fn missing_ops(peer: &StateVector, mine: &StateVector) -> usize {
     let mut missing = 0usize;
     for (client, peer_clock) in peer.iter() {
         let my_clock = mine.get(client);
         if *peer_clock > my_clock {
-            missing += (*peer_clock - my_clock) as usize;
+            missing = missing.saturating_add((*peer_clock - my_clock) as usize);
         }
     }
     missing
@@ -877,5 +1233,519 @@ mod stack_str_tests {
         // Too long for the stack: an error, not a truncated key.
         let mut small = super::StackStr::<8>::new();
         assert!(small.push_counter_key("visits", 7).is_err());
+    }
+}
+
+#[cfg(test)]
+mod name_tests {
+    use super::{Name, SEP};
+
+    #[test]
+    fn root_names_match_the_formatter() {
+        let mut fields: Vec<String> = vec![
+            String::new(),
+            "bio".into(),
+            "tags".into(),
+            "caf\u{e9} \u{1F600}".into(),
+            "a\u{1}b".into(),
+        ];
+        // Every length across the 96-byte stack boundary, for both prefixes.
+        for n in 85..100 {
+            fields.push("x".repeat(n));
+            fields.push(format!("{}\u{e9}", "y".repeat(n)));
+        }
+        for field in &fields {
+            for (prefix, name) in [
+                ("text", Name::root("text", field)),
+                ("set", Name::root("set", field)),
+            ] {
+                assert_eq!(name.as_str(), format!("{prefix}{SEP}{field}"), "{prefix} {field:?}");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod handle_tests {
+    use super::{CrdtDoc, HANDLE_SLOTS};
+
+    /// Field names past the slot count, past the 96-byte stack key, empty,
+    /// non-ASCII, and prefixes of one another.
+    fn fields() -> Vec<String> {
+        let mut fields: Vec<String> = (0..HANDLE_SLOTS + 5).map(|i| format!("f{i}")).collect();
+        fields.push(String::new());
+        fields.push("v".repeat(120));
+        fields.push("caf\u{e9} \u{1F600}".to_string());
+        fields.push("f1".to_string());
+        fields.push("f10".to_string());
+        fields
+    }
+
+    #[test]
+    fn counter_key_handle_matches_counter_key() {
+        for actor in [0u64, 1, 7, u64::MAX] {
+            let doc = CrdtDoc::new(actor);
+            for round in 0..3 {
+                for field in fields() {
+                    assert_eq!(
+                        &*doc.counter_key_handle(&field),
+                        CrdtDoc::counter_key(&field, actor),
+                        "actor {actor} round {round} field {field:?}"
+                    );
+                }
+            }
+            assert!(doc.handles.lock().unwrap().counter_keys.len() <= HANDLE_SLOTS);
+        }
+    }
+
+    #[test]
+    fn increments_through_handles_count_and_replicate() {
+        let doc = CrdtDoc::new(3);
+        let fields = fields();
+        let mut want = std::collections::BTreeMap::<String, i64>::new();
+        for i in 0..400usize {
+            let field = &fields[(i * 7) % fields.len()];
+            let delta = (i % 9) as i64 - 4;
+            doc.increment(field, delta);
+            *want.entry(field.clone()).or_default() += delta;
+        }
+        doc.batch(|b| {
+            for (at, field) in fields.iter().enumerate() {
+                b.increment(field, at as i64);
+                *want.entry(field.clone()).or_default() += at as i64;
+            }
+        });
+        let copy = CrdtDoc::new(4);
+        copy.apply_update(&doc.encode_full()).unwrap();
+        for (field, want) in &want {
+            assert_eq!(doc.counter(field), *want, "{field:?}");
+            assert_eq!(copy.counter(field), *want, "{field:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod root_handle_tests {
+    use super::{CrdtDoc, HANDLE_SLOTS};
+    use yrs::branch::Branch;
+    use yrs::{ReadTxn, Transact, WriteTxn};
+
+    fn same<A: AsRef<Branch>, B: AsRef<Branch>>(a: &A, b: &B) -> bool {
+        std::ptr::eq(a.as_ref(), b.as_ref())
+    }
+
+    fn fields() -> Vec<String> {
+        let mut fields: Vec<String> = (0..HANDLE_SLOTS + 4).map(|i| format!("f{i}")).collect();
+        fields.push(String::new());
+        fields.push("w".repeat(120));
+        fields.push("\u{e9}t\u{e9}".to_string());
+        fields
+    }
+
+    #[test]
+    fn root_handles_are_the_roots_yrs_resolves() {
+        let doc = CrdtDoc::new(1);
+        for round in 0..3 {
+            for field in fields() {
+                let mut txn = doc.doc.transact_mut();
+                let text = doc.text_root(&mut txn, &field);
+                let arr = doc.set_root(&mut txn, &field);
+                let want_text = txn.get_or_insert_text(CrdtDoc::text_name(&field).as_str());
+                let want_arr = txn.get_or_insert_array(CrdtDoc::set_name(&field).as_str());
+                assert!(same(&text, &want_text), "text {field:?} round {round}");
+                assert!(same(&arr, &want_arr), "set {field:?} round {round}");
+                drop(txn);
+                let txn = doc.doc.transact();
+                let got_text = doc.text_root_get(&txn, &field).unwrap();
+                let got_arr = doc.set_root_get(&txn, &field).unwrap();
+                assert!(same(&got_text, &want_text) && same(&got_arr, &want_arr));
+            }
+        }
+        let handles = doc.handles.lock().unwrap();
+        assert_eq!((handles.texts.len(), handles.sets.len()), (HANDLE_SLOTS, HANDLE_SLOTS));
+    }
+
+    #[test]
+    fn reads_of_absent_roots_stay_absent_and_fill_nothing() {
+        let doc = CrdtDoc::new(1);
+        assert_eq!(doc.text("t"), "");
+        assert_eq!(doc.text_len("t"), 0);
+        assert!(!doc.set_contains("s", "x"));
+        assert!(doc.set_members("s").is_empty());
+        let txn = doc.doc.transact();
+        assert!(txn.get_text(CrdtDoc::text_name("t").as_str()).is_none());
+        assert!(txn.get_array(CrdtDoc::set_name("s").as_str()).is_none());
+        let handles = doc.handles.lock().unwrap();
+        assert!(handles.texts.is_empty() && handles.sets.is_empty());
+    }
+
+    #[test]
+    fn text_and_sets_through_handles_read_and_replicate() {
+        let doc = CrdtDoc::new(5);
+        let fields = fields();
+        for i in 0..240usize {
+            let field = &fields[(i * 7) % fields.len()];
+            doc.text_push(field, if i % 2 == 0 { "ab" } else { "c" });
+            doc.set_add(field, &format!("m{}", i % 7));
+        }
+        doc.batch(|b| {
+            for field in &fields {
+                b.text_push(field, "z");
+                b.set_add(field, "last");
+            }
+        });
+        doc.set_remove(&fields[0], "m0");
+        doc.text_insert(&fields[1], 0, ">");
+        doc.text_remove(&fields[2], 0, 1);
+
+        let copy = CrdtDoc::new(6);
+        copy.apply_update(&doc.encode_full()).unwrap();
+        // The copy's roots came from a remote update: its reads take the
+        // lookup path, its first write the creating one.
+        for field in &fields {
+            assert_eq!(doc.text(field), copy.text(field), "{field:?}");
+            assert_eq!(doc.text_len(field), copy.text_len(field), "{field:?}");
+            assert_eq!(doc.set_members(field), copy.set_members(field), "{field:?}");
+            assert!(doc.set_contains(field, "last") && copy.set_contains(field, "last"));
+            copy.text_push(field, "!");
+            copy.set_add(field, "copy");
+        }
+        doc.apply_update(&copy.encode_full()).unwrap();
+        for field in &fields {
+            assert_eq!(doc.text(field), copy.text(field), "{field:?}");
+            assert!(doc.text(field).ends_with("z!"), "{field:?}");
+            assert_eq!(doc.set_members(field), copy.set_members(field), "{field:?}");
+            assert!(doc.set_contains(field, "copy"));
+        }
+        assert!(!doc.set_members(&fields[0]).contains(&"m0".to_string()));
+        assert!(doc.text(&fields[1]).starts_with('>'));
+    }
+}
+
+#[cfg(test)]
+mod state_vector_tests {
+    use super::{write_state_vector, CrdtDoc};
+    use yrs::updates::encoder::Encode;
+    use yrs::{ReadTxn, StateVector, Transact};
+
+    #[test]
+    fn written_state_vector_matches_encode_v1() {
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        // One reused buffer, as the cache keeps it.
+        let mut buf = vec![0xAB; 3];
+        for size in 0..60usize {
+            let mut vector = StateVector::default();
+            for i in 0..size {
+                let client = match i % 4 {
+                    0 => next(),
+                    1 => next() >> 40,
+                    2 => i as u64,
+                    _ => u64::MAX - i as u64,
+                };
+                let clock = match i % 3 {
+                    0 => next() as u32,
+                    1 => (next() >> 57) as u32,
+                    _ => u32::MAX,
+                };
+                vector.set_max(client, clock);
+            }
+            buf.clear();
+            write_state_vector(&vector, &mut buf);
+            assert_eq!(buf, vector.encode_v1(), "size {size}");
+        }
+    }
+
+    #[test]
+    fn cached_state_vector_matches_the_documents_encoding() {
+        let hub = CrdtDoc::new(1);
+        let mut tagged = Vec::new();
+        for actor in 0..30u64 {
+            let d = CrdtDoc::new(100 + actor);
+            for i in 0..(actor % 5 + 1) {
+                d.increment("n", i as i64);
+            }
+            hub.apply_update(&d.encode_full()).unwrap();
+            hub.increment("own", 1);
+            for _ in 0..2 {
+                let want = hub.doc.transact().state_vector().encode_v1();
+                assert_eq!(hub.state_vector(), want, "actor {actor}");
+                assert!(hub.state_vector_is(&want));
+                let mut into = vec![7; 40];
+                hub.state_vector_into(&mut into);
+                assert_eq!(into, want);
+                tagged.clear();
+                tagged.push(9);
+                tagged.extend_from_slice(&want);
+                assert_eq!(hub.tagged_state_vector(9), tagged);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod member_text_tests {
+    use super::CrdtDoc;
+    use std::collections::{BTreeSet, HashSet};
+    use yrs::{Any, Array, ReadTxn, Transact, WriteTxn};
+
+    /// The members as the code before collected them: `to_string` of every
+    /// element, deduplicated by the set.
+    fn old_members(doc: &CrdtDoc, field: &str) -> BTreeSet<String> {
+        let txn = doc.doc.transact();
+        let mut members = BTreeSet::new();
+        if let Some(arr) = txn.get_array(CrdtDoc::set_name(field).as_str()) {
+            for out in arr.iter(&txn) {
+                members.insert(out.to_string(&txn));
+            }
+        }
+        members
+    }
+
+    #[test]
+    fn members_match_to_string_collection() {
+        let doc = CrdtDoc::new(1);
+        // Duplicate-heavy, unique-heavy, empty strings, non-ASCII.
+        for i in 0..300u32 {
+            doc.set_add("dups", &format!("tag-{}", i % 7));
+            doc.set_add("unique", &format!("u{i}-\u{e9}"));
+            doc.set_add("odd", if i % 3 == 0 { "" } else { "x" });
+        }
+        // Elements another writer could store: not strings.
+        {
+            let mut txn = doc.doc.transact_mut();
+            let arr = txn.get_or_insert_array(CrdtDoc::set_name("mixed").as_str());
+            for any in [
+                Any::Number(1.5),
+                Any::BigInt(-7),
+                Any::Bool(true),
+                Any::Null,
+                Any::String("1.5".into()),
+                Any::Number(1.5),
+                Any::String("true".into()),
+                Any::Undefined,
+            ] {
+                arr.push_back(&mut txn, any);
+            }
+        }
+        doc.set_remove("dups", "tag-3");
+        for field in ["dups", "unique", "odd", "mixed", "absent"] {
+            let want = old_members(&doc, field);
+            let got = doc.set_members(field);
+            assert_eq!(got, want.iter().cloned().collect::<Vec<_>>(), "{field}");
+            let want_hash: HashSet<String> = want.iter().cloned().collect();
+            for probe in want.iter().map(String::as_str).chain(["tag-3", "nope", "", "1.5", "null"]) {
+                assert_eq!(doc.set_contains(field, probe), want_hash.contains(probe), "{field} {probe:?}");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod register_json_tests {
+    use super::{register_json, CrdtDoc};
+    use serde::{Serialize, Serializer};
+    use std::collections::BTreeMap;
+
+    #[derive(Serialize)]
+    struct Profile {
+        name: String,
+        tags: Vec<String>,
+        score: f64,
+        id: u64,
+        note: Option<String>,
+    }
+
+    /// Writes a register from inside its own serialization: the reused
+    /// buffer is busy, so the inner write takes the fallback path.
+    struct Nested(&'static str);
+
+    impl Serialize for Nested {
+        fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+            let inner = register_json(&self.0).unwrap();
+            assert_eq!(&*inner, serde_json::to_string(&self.0).unwrap());
+            s.serialize_str(&inner)
+        }
+    }
+
+    struct Fails;
+
+    impl Serialize for Fails {
+        fn serialize<S: Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
+            Err(serde::ser::Error::custom("no value here"))
+        }
+    }
+
+    fn same<T: Serialize>(value: &T) {
+        match (register_json(value), serde_json::to_string(value)) {
+            (Ok(got), Ok(want)) => assert_eq!(&*got, want),
+            (Err(got), Err(want)) => assert_eq!(got.to_string(), want.to_string()),
+            (got, want) => panic!("{:?} vs {:?}", got.map(|_| ()), want.map(|_| ())),
+        }
+    }
+
+    #[test]
+    fn register_json_matches_to_string() {
+        same(&"plain");
+        same(&"quotes \" backslash \\ newline \n tab \t nul \u{0} \u{1}");
+        same(&"caf\u{e9} \u{1F600} \u{2028}");
+        same(&String::new());
+        for v in [0i64, -1, i64::MIN, i64::MAX] {
+            same(&v);
+        }
+        for f in [0.0f64, -0.0, 1.5, 1e300, f64::MIN_POSITIVE, f64::NAN, f64::INFINITY] {
+            same(&f);
+        }
+        same(&Option::<u8>::None);
+        same(&vec![1u8, 2, 3]);
+        same(&Profile {
+            name: "Ada".into(),
+            tags: vec!["a".into(), "\u{e9}".into()],
+            score: 0.1 + 0.2,
+            id: u64::MAX,
+            note: None,
+        });
+        let mut map = BTreeMap::new();
+        map.insert("k".to_string(), vec![Some(1), None]);
+        same(&map);
+        // Past the kept-buffer bound, then small again (a fresh buffer).
+        same(&"x".repeat(200_000));
+        same(&"after the big one");
+        // Errors: a non-string map key, and a Serialize impl that fails.
+        let mut bad = BTreeMap::new();
+        bad.insert((1, 2), 3);
+        same(&bad);
+        same(&Fails);
+        same(&"buffer still usable after an error");
+        same(&Nested("inner \u{e9}"));
+    }
+
+    #[test]
+    fn registers_written_through_the_buffer_read_back() {
+        let doc = CrdtDoc::new(1);
+        for i in 0..200u32 {
+            doc.set_register(&format!("r{}", i % 13), &format!("value {i} \u{e9}\"")).unwrap();
+        }
+        doc.batch(|b| b.set_register("p", &vec![1.5f64, -2.0]).unwrap());
+        let err = doc.set_register("bad", &Fails).unwrap_err().to_string();
+        assert_eq!(
+            err,
+            format!("value codec for field `bad`: {}", serde_json::to_string(&Fails).unwrap_err())
+        );
+        let copy = CrdtDoc::new(2);
+        copy.apply_update(&doc.encode_full()).unwrap();
+        for d in [&doc, &copy] {
+            for r in 0..13u32 {
+                let last = (0..200u32).filter(|i| i % 13 == r).max().unwrap();
+                assert_eq!(
+                    d.get_register::<String>(&format!("r{r}")).unwrap(),
+                    Some(format!("value {last} \u{e9}\""))
+                );
+            }
+            assert_eq!(d.get_register::<Vec<f64>>("p").unwrap(), Some(vec![1.5, -2.0]));
+            assert_eq!(d.get_register::<String>("bad").unwrap(), None);
+        }
+    }
+}
+
+#[cfg(test)]
+mod missing_ops_tests {
+    use super::missing_ops;
+    use yrs::StateVector;
+
+    #[test]
+    fn missing_ops_saturates_instead_of_overflowing() {
+        let mut peer = StateVector::default();
+        for client in 1..=3u64 {
+            peer.set_max(client, u32::MAX);
+        }
+        let mut mine = StateVector::default();
+        mine.set_max(2, 7);
+        let exact = 2 * u32::MAX as u64 + (u32::MAX - 7) as u64;
+        let want = usize::try_from(exact).unwrap_or(usize::MAX);
+        assert_eq!(missing_ops(&peer, &mine), want);
+        assert_eq!(missing_ops(&mine, &peer), 0);
+    }
+}
+
+#[cfg(test)]
+mod load_tests {
+    use super::CrdtDoc;
+    use yrs::Doc;
+
+    /// What `CrdtStore::load` did before: a new document, then a merge.
+    fn two_transactions(actor: u64, state: &[u8]) -> Result<CrdtDoc, String> {
+        let doc = CrdtDoc::new(actor);
+        doc.apply_update(state).map_err(|e| e.to_string())?;
+        Ok(doc)
+    }
+
+    fn sample_states() -> Vec<Vec<u8>> {
+        let empty = CrdtDoc::new(1);
+        let busy = CrdtDoc::new(2);
+        for i in 0..60i64 {
+            busy.increment(["a", "b", "c"][i as usize % 3], i - 20);
+            busy.set_register(&format!("r{}", i % 7), &i).unwrap();
+            busy.set_add("s", &format!("m{}", i % 9));
+            busy.text_push("t", "ab\u{e9}");
+        }
+        busy.set_remove("s", "m3");
+        busy.text_remove("t", 2, 10);
+        busy.remove_register("r1");
+        let merged = CrdtDoc::new(3);
+        merged.apply_update(&busy.encode_full()).unwrap();
+        merged.increment("a", 5);
+        vec![
+            empty.encode_full(),
+            busy.encode_full(),
+            merged.encode_full(),
+            merged.encode_update_since(&busy.state_vector()).unwrap(),
+        ]
+    }
+
+    #[test]
+    fn one_transaction_load_matches_new_then_apply() {
+        for (n, state) in sample_states().iter().enumerate() {
+            let old = two_transactions(9, state).unwrap();
+            let new = CrdtDoc::from_doc_with_state(Doc::new(), 9, state).unwrap();
+            assert_eq!(new.encode_full(), old.encode_full(), "state {n}");
+            assert_eq!(new.state_vector(), old.state_vector(), "state {n}");
+            assert_eq!(new.revision(), old.revision(), "state {n}");
+            assert!(new.take_local_updates().is_empty() && old.take_local_updates().is_empty());
+            for field in ["a", "b", "c"] {
+                assert_eq!(new.counter(field), old.counter(field));
+            }
+            // Root-map keys come out in yrs's HashMap order (a RandomState per
+            // document), so compare them as sets.
+            let keys = |d: &CrdtDoc| {
+                let mut k = d.register_keys();
+                k.sort_unstable();
+                k
+            };
+            assert_eq!(keys(&new), keys(&old), "state {n}");
+            assert_eq!(new.set_members("s"), old.set_members("s"));
+            assert_eq!(new.text("t"), old.text("t"));
+            // Both keep working as logged documents.
+            new.increment("a", 1);
+            old.increment("a", 1);
+            assert_eq!(new.counter("a"), old.counter("a"));
+            assert_eq!(new.take_local_updates().len(), 1);
+            assert_eq!(new.revision(), old.revision());
+        }
+    }
+
+    #[test]
+    fn one_transaction_load_fails_as_new_then_apply() {
+        let inputs: [&[u8]; 4] = [b"", b"\xff\xff\xff", b"\x01\x05\x00", b"\x00\x00\x07"];
+        for bad in inputs {
+            let old = two_transactions(9, bad).err();
+            let new = CrdtDoc::from_doc_with_state(Doc::new(), 9, bad).err().map(|e| e.to_string());
+            assert_eq!(new, old, "{bad:?}");
+        }
     }
 }

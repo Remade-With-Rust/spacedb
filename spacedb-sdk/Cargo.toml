@@ -1,6 +1,6 @@
 [package]
 name = "spacedb-sdk"
-version = "0.7.6"
+version = "0.8.0"
 edition = "2021"
 rust-version = "1.95"
 readme = "README.md"
@@ -22,9 +22,9 @@ crate-type = ["rlib"]
 # Optional so `default-features = false` genuinely removes it from the graph,
 # not merely from a cfg.
 rusty_alloc-api = { version = "2.6", optional = true }
-spacedb-crdt = { path = "../spacedb-crdt", version = "0.7.6", default-features = false }
+spacedb-crdt = { path = "../spacedb-crdt", version = "0.8.0", default-features = false }
 spacedb-access = { workspace = true }
-spacedb-consistency = { path = "../spacedb-consistency", version = "0.7.6", default-features = false }
+spacedb-consistency = { path = "../spacedb-consistency", version = "0.8.0", default-features = false }
 spacedb-meter = { workspace = true }
 thiserror = "1"
 

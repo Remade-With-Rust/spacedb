@@ -224,3 +224,52 @@ fn deploy_validation_allows_only_the_host_call_import() {
     let err = rt.validate_function(&no_abi).unwrap_err();
     assert!(err.to_string().contains("missing required export"), "got: {err}");
 }
+
+/// A guest whose host_call passes `op_ptr = -1, op_len = 2`: the host used to
+/// sign-extend the pointer and add the length unchecked, which panics under
+/// overflow checks (debug and test builds) inside the host function. It must
+/// trap the run instead, with every other negative pair too.
+const NEGATIVE_SLICE_WAT: &str = r#"
+    (module
+      (import "spacedb" "host_call" (func $host (param i32 i32 i32 i32) (result i64)))
+      (memory (export "memory") 1)
+      (global $bump (mut i32) (i32.const 1024))
+      (func (export "alloc") (param $len i32) (result i32)
+        (local $p i32)
+        (local.set $p (global.get $bump))
+        (global.set $bump (i32.add (global.get $bump) (local.get $len)))
+        (local.get $p))
+      (func (export "run") (param $in_ptr i32) (param $in_len i32) (result i64)
+        (call $host
+          (i32.load (i32.const 0))
+          (i32.load (i32.const 4))
+          (i32.load (i32.const 8))
+          (i32.load (i32.const 12)))))
+"#;
+
+#[test]
+fn a_negative_guest_pointer_or_length_traps_rather_than_panicking_the_host() {
+    let rt = FunctionRuntime::new().unwrap();
+    let base = wat::parse_str(NEGATIVE_SLICE_WAT).unwrap();
+    for args in [[-1i32, 2, 0, 0], [0, -1, 0, 0], [-1, -1, 0, 0], [0, 0, -1, 2], [8, 3, i32::MIN, -1]] {
+        // The four arguments live in the data segment the guest loads them from.
+        let mut data = Vec::new();
+        for a in args {
+            data.extend_from_slice(&a.to_le_bytes());
+        }
+        let wat = NEGATIVE_SLICE_WAT.replace(
+            "(global $bump",
+            &format!(
+                "(data (i32.const 0) \"{}\")\n      (global $bump",
+                data.iter().map(|b| format!("\\{b:02x}")).collect::<String>()
+            ),
+        );
+        assert_ne!(wat, NEGATIVE_SLICE_WAT);
+        let wasm = wat::parse_str(&wat).unwrap();
+        assert_ne!(wasm, base);
+        let err = rt
+            .run_with_ctx(&wasm, b"", &RunLimits::default(), ctx(snapshot(&[]), RW, &[]))
+            .unwrap_err();
+        assert!(err.to_string().contains("slice out of bounds"), "{args:?}: got {err}");
+    }
+}

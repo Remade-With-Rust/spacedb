@@ -39,6 +39,7 @@
 //! A rights violation, a zero-knowledge collection, or a malformed payload **traps
 //! the run** — the write-set is discarded with it (all-or-nothing).
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -49,7 +50,7 @@ use wasmtime::{
 
 use crate::corroborate::FunctionRun;
 use crate::error::{QueryError, QueryResult};
-use crate::runtime::{Execution, FunctionRuntime, RunLimits};
+use crate::runtime::{Execution, FunctionRuntime, HashOrigin, RunLimits};
 
 /// A pinned record view: `(collection, record id) → value bytes`, materialized at
 /// one frontier. `BTreeMap` so iteration (and every digest over it) is
@@ -145,21 +146,21 @@ impl FunctionCtx {
     /// Digest of the write-set — the second half of mutation corroboration
     /// (executors must agree on it, not just on the output).
     pub fn writes_digest(&self) -> [u8; 32] {
-        let mut h = blake3::Hasher::new();
+        let mut h = BatchHasher::with_capacity(0);
         for ((c, id), v) in &self.overlay {
-            frame(&mut h, c.as_bytes());
-            frame(&mut h, id.as_bytes());
+            h.frame(c.as_bytes());
+            h.frame(id.as_bytes());
             match v {
                 Some(bytes) => {
-                    h.update(&[1]);
-                    frame(&mut h, bytes);
+                    h.byte(1);
+                    h.frame(bytes);
                 }
                 None => {
-                    h.update(&[0]);
+                    h.byte(0);
                 }
             }
         }
-        *h.finalize().as_bytes()
+        h.finish()
     }
 
     /// Total key+value bytes the write-set will add to the store — what the caller
@@ -209,37 +210,14 @@ impl FunctionCtx {
                 }
                 let c = std::str::from_utf8(payload).map_err(|_| "query: collection must be UTF-8")?;
                 self.check_open(c)?;
-                // Snapshot merged with this run's overlay, sorted by id (BTreeMap order).
+                // Snapshot merged with this run's overlay, sorted by id.
                 // Both maps order by (collection, id), so collection `c` is the
                 // contiguous range starting at (c, "") - read just that.
                 let (lc, lid) = &mut self.lookup;
                 lc.clear();
                 lc.push_str(c);
                 lid.clear();
-                let from = &self.lookup;
-                let mut live: BTreeMap<&str, &[u8]> = self
-                    .snapshot
-                    .range::<(String, String), _>(from..)
-                    .take_while(|((col, _), _)| col == c)
-                    .map(|((_, id), v)| (id.as_str(), v.as_slice()))
-                    .collect();
-                for ((col, id), v) in self.overlay.range::<(String, String), _>(from..) {
-                    if col != c {
-                        break;
-                    }
-                    match v {
-                        Some(bytes) => {
-                            live.insert(id.as_str(), bytes.as_slice());
-                        }
-                        None => {
-                            live.remove(id.as_str());
-                        }
-                    }
-                }
-                for (id, v) in live {
-                    frame_into(out, id.as_bytes());
-                    frame_into(out, v);
-                }
+                frame_collection(&self.snapshot, &self.overlay, &self.lookup, out);
                 Ok(())
             }
             "put" => {
@@ -340,7 +318,7 @@ impl FunctionRuntime {
             *h.finalize().as_bytes()
         };
 
-        let module = self.module(&workload_hash, module_wasm)?;
+        let module = self.module(&workload_hash, HashOrigin::Computed, module_wasm)?;
 
         let max_bytes = limits.max_mem_mb as usize * 1024 * 1024;
         let mut store = Store::new(
@@ -442,9 +420,14 @@ fn host_call(
     let resp = {
         let (data, state) = memory.data_and_store_mut(&mut caller);
         let data: &[u8] = data;
+        // Guest pointers and lengths are wasm32 `i32`s read as unsigned, as
+        // wasm itself reads them; the end is checked, so no guest value can
+        // overflow it (a sign-extended negative `i32` used to, which panics
+        // the host under overflow checks).
         let slice = |ptr: i32, len: i32| {
-            let (ptr, len) = (ptr as usize, len as usize);
-            data.get(ptr..ptr + len)
+            let (ptr, len) = (ptr as u32 as usize, len as u32 as usize);
+            ptr.checked_add(len)
+                .and_then(|end| data.get(ptr..end))
                 .ok_or_else(|| wasmtime::Error::msg("host_call: slice out of bounds"))
         };
         let op_bytes = slice(op_ptr, op_len)?;
@@ -514,9 +497,99 @@ fn split3(payload: &[u8]) -> Option<(&str, &str, &[u8])> {
     Some((c, id, &rest[second + 1..]))
 }
 
-fn frame(h: &mut blake3::Hasher, bytes: &[u8]) {
-    h.update(&(bytes.len() as u32).to_le_bytes());
-    h.update(bytes);
+/// Frame collection `from.0`'s records as the run sees them, ascending by id:
+/// the snapshot's, with this run's overlay applied (a put replaces or adds a
+/// record, a tombstone hides one). Both maps are already sorted by id within
+/// the collection, so this merges the two ranges in one pass; on an id both
+/// hold, the overlay's edit wins. The same records in the same order as
+/// collecting the snapshot's range into a map and applying the overlay to it,
+/// without building that map.
+fn frame_collection(
+    snapshot: &RecordSnapshot,
+    overlay: &BTreeMap<(String, String), Option<Vec<u8>>>,
+    from: &(String, String),
+    out: &mut Vec<u8>,
+) {
+    let c = from.0.as_str();
+    let mut base = snapshot
+        .range::<(String, String), _>(from..)
+        .take_while(|((col, _), _)| col == c)
+        .map(|((_, id), v)| (id.as_str(), v.as_slice()))
+        .peekable();
+    let mut edits = overlay
+        .range::<(String, String), _>(from..)
+        .take_while(|((col, _), _)| col == c)
+        .map(|((_, id), v)| (id.as_str(), v.as_deref()))
+        .peekable();
+    loop {
+        let (id, value) = match (base.peek(), edits.peek()) {
+            (None, None) => break,
+            (Some(_), None) => base.next().map(|(id, v)| (id, Some(v))),
+            (None, Some(_)) => edits.next(),
+            (Some(&(b, _)), Some(&(e, _))) => match b.cmp(e) {
+                Ordering::Less => base.next().map(|(id, v)| (id, Some(v))),
+                Ordering::Greater => edits.next(),
+                Ordering::Equal => {
+                    base.next();
+                    edits.next()
+                }
+            },
+        }
+        .expect("peeked");
+        if let Some(v) = value {
+            frame_into(out, id.as_bytes());
+            frame_into(out, v);
+        }
+    }
+}
+
+/// Bytes gathered before they are hashed. A record's framed pieces are a
+/// few bytes each, and each `Hasher::update` has a fixed cost of its own on
+/// top of the hashing; a batch this size is hashed in whole BLAKE3 chunks.
+const HASH_BATCH: usize = 4096;
+
+/// A BLAKE3 hasher fed in batches: the pieces are gathered into one buffer
+/// and hashed together, a piece of `HASH_BATCH` bytes or more directly. BLAKE3
+/// hashes the concatenation of everything it is given, however it is split
+/// across `update` calls, so the digest is the one hashing each piece on its
+/// own gives.
+struct BatchHasher {
+    hasher: blake3::Hasher,
+    batch: Vec<u8>,
+}
+
+impl BatchHasher {
+    fn with_capacity(capacity: usize) -> Self {
+        Self {
+            hasher: blake3::Hasher::new(),
+            batch: Vec::with_capacity(capacity),
+        }
+    }
+
+    fn byte(&mut self, b: u8) {
+        self.batch.push(b);
+    }
+
+    /// `u32le(len) ++ bytes`.
+    fn frame(&mut self, bytes: &[u8]) {
+        self.batch.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+        if bytes.len() >= HASH_BATCH {
+            self.hasher.update(&self.batch);
+            self.batch.clear();
+            self.hasher.update(bytes);
+        } else {
+            self.batch.extend_from_slice(bytes);
+            if self.batch.len() >= HASH_BATCH {
+                self.hasher.update(&self.batch);
+                self.batch.clear();
+            }
+        }
+    }
+
+    fn finish(mut self) -> [u8; 32] {
+        self.hasher.update(&self.batch);
+        *self.hasher.finalize().as_bytes()
+    }
 }
 
 fn frame_into(out: &mut Vec<u8>, bytes: &[u8]) {
@@ -525,15 +598,206 @@ fn frame_into(out: &mut Vec<u8>, bytes: &[u8]) {
 }
 
 fn hash_records(records: &RecordSnapshot) -> [u8; 32] {
-    let mut h = blake3::Hasher::new();
+    // The batch holds under HASH_BATCH bytes plus one framed piece of under
+    // HASH_BATCH before it is flushed, so it never regrows.
+    let mut h = BatchHasher::with_capacity(2 * HASH_BATCH + 16);
     for ((c, id), v) in records {
-        frame(&mut h, c.as_bytes());
-        frame(&mut h, id.as_bytes());
-        frame(&mut h, v);
+        h.frame(c.as_bytes());
+        h.frame(id.as_bytes());
+        h.frame(v);
     }
-    *h.finalize().as_bytes()
+    h.finish()
 }
 
 fn hash(bytes: &[u8]) -> [u8; 32] {
     *blake3::hash(bytes).as_bytes()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    type Overlay = BTreeMap<(String, String), Option<Vec<u8>>>;
+
+    /// The form `frame_collection` replaced, kept as its oracle: collect the
+    /// snapshot's range into a map, apply the overlay, frame the map.
+    fn frame_collection_by_map(
+        snapshot: &RecordSnapshot,
+        overlay: &Overlay,
+        from: &(String, String),
+        out: &mut Vec<u8>,
+    ) {
+        let c = from.0.as_str();
+        let mut live: BTreeMap<&str, &[u8]> = snapshot
+            .range::<(String, String), _>(from..)
+            .take_while(|((col, _), _)| col == c)
+            .map(|((_, id), v)| (id.as_str(), v.as_slice()))
+            .collect();
+        for ((col, id), v) in overlay.range::<(String, String), _>(from..) {
+            if col != c {
+                break;
+            }
+            match v {
+                Some(bytes) => {
+                    live.insert(id.as_str(), bytes.as_slice());
+                }
+                None => {
+                    live.remove(id.as_str());
+                }
+            }
+        }
+        for (id, v) in live {
+            frame_into(out, id.as_bytes());
+            frame_into(out, v);
+        }
+    }
+
+    #[test]
+    fn the_merged_query_frames_exactly_what_the_map_did() {
+        let mut s = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        let collections = ["", "a", "b", "bb", "c"];
+        let ids = ["", "k", "k0", "k1", "k10", "k2", "z", "\u{e9}"];
+        for trial in 0..400 {
+            let mut snapshot = RecordSnapshot::new();
+            let mut overlay = Overlay::new();
+            for _ in 0..(next() % 24) {
+                let c = collections[next() as usize % collections.len()];
+                let id = ids[next() as usize % ids.len()];
+                let v = vec![(next() % 251) as u8; (next() % 4) as usize];
+                snapshot.insert((c.to_string(), id.to_string()), v);
+            }
+            for _ in 0..(next() % 12) {
+                let c = collections[next() as usize % collections.len()];
+                let id = ids[next() as usize % ids.len()];
+                let edit = (next() % 3 != 0).then(|| vec![(next() % 251) as u8; (next() % 4) as usize]);
+                overlay.insert((c.to_string(), id.to_string()), edit);
+            }
+            for c in collections.iter().chain(&["zz"]) {
+                let from = (c.to_string(), String::new());
+                let (mut merged, mut by_map) = (Vec::new(), Vec::new());
+                frame_collection(&snapshot, &overlay, &from, &mut merged);
+                frame_collection_by_map(&snapshot, &overlay, &from, &mut by_map);
+                assert_eq!(merged, by_map, "trial {trial} collection {c:?}");
+            }
+        }
+    }
+
+    /// Through the host op: an overlay put before the first snapshot id, one
+    /// on a snapshot id, one between, a tombstone on a snapshot id and one on
+    /// an absent id, next to other collections.
+    #[test]
+    fn query_sees_puts_and_tombstones_interleaved_with_the_snapshot() {
+        let snapshot: RecordSnapshot = [("b", "k2"), ("c", "k1"), ("c", "k3"), ("c", "k5"), ("d", "k1")]
+            .into_iter()
+            .map(|(c, id)| ((c.to_string(), id.to_string()), format!("{c}/{id}").into_bytes()))
+            .collect();
+        let rights = CtxRights { read: true, write: true };
+        let mut ctx = FunctionCtx::new(snapshot, rights, BTreeSet::new());
+        let mut out = Vec::new();
+        let edits: [(&str, &[u8]); 6] = [
+            ("put", b"c\0k0\0new0"),
+            ("put", b"c\0k3\0new3"),
+            ("put", b"c\0k4\0new4"),
+            ("delete", b"c\0k5"),
+            ("delete", b"c\0k9"),
+            ("put", b"b\0k9\0other"),
+        ];
+        for (op, payload) in edits {
+            ctx.dispatch(op, payload, &mut out).unwrap();
+        }
+        ctx.dispatch("query", b"c", &mut out).unwrap();
+        let mut want = Vec::new();
+        for (id, v) in [("k0", "new0"), ("k1", "c/k1"), ("k3", "new3"), ("k4", "new4")] {
+            frame_into(&mut want, id.as_bytes());
+            frame_into(&mut want, v.as_bytes());
+        }
+        assert_eq!(out, want);
+    }
+
+    /// The per-piece form the batch hasher replaced, kept as its oracle.
+    fn frame_piecewise(h: &mut blake3::Hasher, bytes: &[u8]) {
+        h.update(&(bytes.len() as u32).to_le_bytes());
+        h.update(bytes);
+    }
+
+    fn hash_records_piecewise(records: &RecordSnapshot) -> [u8; 32] {
+        let mut h = blake3::Hasher::new();
+        for ((c, id), v) in records {
+            frame_piecewise(&mut h, c.as_bytes());
+            frame_piecewise(&mut h, id.as_bytes());
+            frame_piecewise(&mut h, v);
+        }
+        *h.finalize().as_bytes()
+    }
+
+    fn writes_digest_piecewise(overlay: &Overlay) -> [u8; 32] {
+        let mut h = blake3::Hasher::new();
+        for ((c, id), v) in overlay {
+            frame_piecewise(&mut h, c.as_bytes());
+            frame_piecewise(&mut h, id.as_bytes());
+            match v {
+                Some(bytes) => {
+                    h.update(&[1]);
+                    frame_piecewise(&mut h, bytes);
+                }
+                None => {
+                    h.update(&[0]);
+                }
+            }
+        }
+        *h.finalize().as_bytes()
+    }
+
+    /// The batched digests equal the per-piece ones: empty, tiny, many small
+    /// records (several batches), and values on both sides of HASH_BATCH,
+    /// which skip the batch.
+    #[test]
+    fn batched_digests_equal_the_per_piece_digests() {
+        let mut s = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = move || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        let sizes = [0usize, 1, 31, 32, 1023, 1024, 4091, 4095, 4096, 4097, 9000, 70_000];
+        for trial in 0..60u32 {
+            let mut records = RecordSnapshot::new();
+            let mut overlay = Overlay::new();
+            let n = match trial % 4 {
+                0 => 0,
+                1 => 3,
+                2 => 600,
+                _ => 40,
+            };
+            for i in 0..n {
+                let len = if trial % 4 == 3 {
+                    sizes[next() as usize % sizes.len()]
+                } else {
+                    (next() % 40) as usize
+                };
+                let v: Vec<u8> = (0..len).map(|_| next() as u8).collect();
+                let key = (format!("c{}", next() % 3), format!("k{i:04}"));
+                if next() % 4 == 0 {
+                    overlay.insert(key.clone(), None);
+                } else {
+                    overlay.insert(key.clone(), Some(v.clone()));
+                }
+                records.insert(key, v);
+            }
+            assert_eq!(hash_records(&records), hash_records_piecewise(&records), "trial {trial}");
+            let rights = CtxRights { read: true, write: true };
+            let mut ctx = FunctionCtx::new(RecordSnapshot::new(), rights, BTreeSet::new());
+            ctx.overlay = overlay.clone();
+            assert_eq!(ctx.writes_digest(), writes_digest_piecewise(&overlay), "trial {trial}");
+        }
+        // And one known answer: the empty snapshot is BLAKE3 of nothing.
+        assert_eq!(hash_records(&RecordSnapshot::new()), *blake3::hash(b"").as_bytes());
+    }
 }
