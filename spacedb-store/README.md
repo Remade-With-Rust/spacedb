@@ -79,6 +79,15 @@ Depends on **no** MATA crate. MATA-specific capability (vault key, identity,
 mesh replication, settlement) enters only through seams this crate defines. The
 dependency arrow is MATA → SpaceDB, never the reverse.
 
+## Added in 0.8.1
+
+- `Collection::<K, String>::for_each` visits a range and lends each row's key and
+  value: the same rows, order and checks as `range`, with no owned row built.
+  The callback can stop the scan early. `KeyLend` is the borrowing key decoder
+  behind it.
+- `prefix_successor` and `str_prefix_successor`: the upper bound of a prefix
+  scan, so it ends with the prefix and not with the table.
+
 ## Performance (0.7.3)
 
 `ir_redb` 330.43M -> 329.51M (-0.28%), `ir_store` 191.17M -> 190.99M (-0.09%),

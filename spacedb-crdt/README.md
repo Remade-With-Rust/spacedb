@@ -96,6 +96,13 @@ final state.
 
 Depends on `yrs` and `spacedb-store` — never on a MATA crate.
 
+## Added in 0.8.1
+
+- `CrdtDoc::for_each_register` visits the registers whose field starts with a
+  prefix and lends each field and its stored JSON text, in one transaction and
+  without a copy or a second lookup.
+- `CrdtDoc::with_register` lends one register's stored JSON text.
+
 ## Performance (0.7.2)
 
 Measured on exact instruction counts (callgrind) with deterministic drivers

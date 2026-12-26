@@ -38,7 +38,10 @@ mod error;
 pub use error::{StoreError, StoreResult};
 
 pub mod codec;
-pub use codec::{decode_value, encode_value, Bytes, KeyDecode, KeyEncode};
+pub use codec::{
+    decode_value, encode_value, prefix_successor, str_prefix_successor, Bytes, KeyDecode, KeyEncode,
+    KeyLend,
+};
 
 pub mod engine;
 pub use engine::{Durability, KvEngine, ReadTx, Readable, WriteTx};

@@ -19,12 +19,13 @@
 
 use std::borrow::Cow;
 use std::marker::PhantomData;
+use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use serde::{de::DeserializeOwned, Serialize};
 
-use crate::codec::{decode_value, decode_value_borrowed, encode_value_into, Bytes, KeyDecode, KeyEncode};
+use crate::codec::{decode_value, decode_value_borrowed, encode_value_into, Bytes, KeyDecode, KeyEncode, KeyLend};
 use crate::compress::{pack_value_in_place, unpack_value, unpack_value_into, Compression};
 
 use crate::crypto::{
@@ -388,6 +389,92 @@ where
             Ok(())
         })?;
         Ok(out)
+    }
+}
+
+impl<K: KeyEncode + KeyDecode + KeyLend> Collection<K, String> {
+    /// Visit the rows in `[lo, hi)` in ascending logical key order, lending the
+    /// key and the value to `f` instead of building an owned row for each.
+    ///
+    /// The rows, their order and every check are those of
+    /// [`range`](Collection::range): the caller's transaction, one DEK unwrap on
+    /// the first row (an empty range never touches the vault), and
+    /// authentication, decompression, key decoding and the UTF-8 check on each
+    /// row visited. The bounds may be any form that encodes like `K` (a
+    /// `(&str, &str)` for a `(String, String)` key).
+    ///
+    /// `f` returns [`ControlFlow::Continue`] for the next row, or
+    /// [`ControlFlow::Break`] with a value of the caller's (an early result, or
+    /// its own error) to stop; that value comes back as `Ok(Break(value))` and no
+    /// later row is read or checked. `Ok(Continue(()))` means every row was
+    /// visited. `Err` is a failure of the scan itself; the rows before the bad
+    /// one have already been visited, so discard what `f` gathered from them.
+    ///
+    /// `f` must not use `tx`: the engine may hold it for the whole scan.
+    ///
+    /// ```
+    /// use std::ops::ControlFlow;
+    /// use std::sync::Arc;
+    /// use spacedb_store::{Collection, Durability, KvEngine, MemEngine, StaticKeyProvider, WriteTx};
+    ///
+    /// # fn main() -> spacedb_store::StoreResult<()> {
+    /// let engine = MemEngine::new();
+    /// let keys = Arc::new(StaticKeyProvider::new([7; 32]));
+    /// let notes: Collection<(String, String), String> =
+    ///     Collection::open_or_create(&engine, keys, "notes", 1)?;
+    /// let mut w = engine.begin_write(Durability::Immediate)?;
+    /// notes.put(&mut w, &("ann".into(), "1".into()), &"milk".into())?;
+    /// notes.put(&mut w, &("ann".into(), "2".into()), &"bread".into())?;
+    /// w.commit()?;
+    ///
+    /// let tx = engine.begin_read()?;
+    /// let mut bytes = 0;
+    /// let done: ControlFlow<()> = notes.for_each(&tx, &("ann", ""), &("ano", ""), |(_owner, _id), text| {
+    ///     bytes += text.len();
+    ///     ControlFlow::Continue(())
+    /// })?;
+    /// assert!(done.is_continue());
+    /// assert_eq!(bytes, 9);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn for_each<T, L, H, B, F>(&self, tx: &T, lo: &L, hi: &H, mut f: F) -> StoreResult<ControlFlow<B>>
+    where
+        T: Readable,
+        L: KeyEncode + ?Sized,
+        H: KeyEncode + ?Sized,
+        F: for<'r> FnMut(K::Ref<'r>, &'r str) -> ControlFlow<B>,
+    {
+        let mut opener: Option<RowOpener> = None;
+        let mut row: Vec<u8> = Vec::new();
+        let mut scratch: Vec<u8> = Vec::new();
+        let mut stopped: Option<B> = None;
+        let walked = tx.range_with(&self.name, &lo.encode(), &hi.encode(), &mut |key_bytes, sealed| {
+            let opener = match &mut opener {
+                Some(o) => o,
+                None => opener.insert(self.with_cipher(|c| Ok(RowOpener::from_cipher(c.clone())))?),
+            };
+            row.clear();
+            row.extend_from_slice(sealed);
+            let plain = opener.open_in_place(&self.name, key_bytes, self.schema_version, &mut row)?;
+            let key = K::lend(key_bytes)?;
+            let encoded: &[u8] = match self.format {
+                ValueFormat::Legacy => &row[plain],
+                ValueFormat::Prefixed => unpack_value_into(&row[plain], &mut scratch)?,
+            };
+            match f(key, decode_value_borrowed(encoded)?) {
+                ControlFlow::Continue(()) => Ok(()),
+                ControlFlow::Break(b) => {
+                    stopped = Some(b);
+                    // Only an error stops the engine's walk; it is dropped below.
+                    Err(StoreError::Engine(String::new()))
+                }
+            }
+        });
+        match stopped {
+            Some(b) => Ok(ControlFlow::Break(b)),
+            None => walked.map(ControlFlow::Continue),
+        }
     }
 }
 

@@ -5,6 +5,7 @@
 //! placeholder), tampering at the engine level is caught, a wrong vault key
 //! cannot read, and a cold vault blocks access.
 
+use std::ops::ControlFlow;
 use std::sync::Arc;
 
 use spacedb_store::{
@@ -167,6 +168,120 @@ fn encrypted_range_round_trips(e: &impl KvEngine) {
     assert_eq!(got, vec![(1, 10), (2, 20), (3, 30)]);
 }
 
+/// The rows `for_each` lends, as owned rows, with the error text if it failed.
+fn lent<E: KvEngine>(
+    e: &E,
+    c: &Collection<(String, String), String>,
+    lo: (&str, &str),
+    hi: (&str, &str),
+) -> Result<Vec<((String, String), String)>, String> {
+    let r = e.begin_read().unwrap();
+    let mut out = Vec::new();
+    let done: ControlFlow<()> = c
+        .for_each(&r, &lo, &hi, |(t, id), doc| {
+            out.push(((t.into_owned(), id.into_owned()), doc.to_string()));
+            ControlFlow::Continue(())
+        })
+        .map_err(|e| e.to_string())?;
+    assert!(done.is_continue());
+    Ok(out)
+}
+
+/// `for_each` lends the rows `range` returns, in its order, whatever the row's
+/// size, and stops where the callback says.
+fn for_each_lends_what_range_returns(e: &impl KvEngine) {
+    let c: Collection<(String, String), String> = Collection::open_or_create(e, warm(), "docs", 1).unwrap();
+    let own = |t: &str, id: &str| (t.to_string(), id.to_string());
+    {
+        let mut w = e.begin_write(Durability::Immediate).unwrap();
+        for i in 0..40usize {
+            let id = format!("db-{}/{i:03}\u{e9}", i % 12);
+            let doc = format!("{{\"n\":{i}}}\n\u{1F980}").repeat(i * 3);
+            c.put(&mut w, &own(["a", "b"][i % 2], &id), &doc).unwrap();
+        }
+        c.put(&mut w, &own("a", "nul\0in it"), &String::new()).unwrap();
+        w.commit().unwrap();
+    }
+    let bounds = [
+        (("a", ""), ("a", "\u{10FFFF}")),
+        (("b", "db-1/"), ("b", "db-10")),
+        (("a", ""), ("c", "")),
+        (("x", ""), ("y", "")),
+    ];
+    let r = e.begin_read().unwrap();
+    let want: Vec<_> = bounds
+        .iter()
+        .map(|(lo, hi)| c.range(&r, &own(lo.0, lo.1), &own(hi.0, hi.1)).unwrap())
+        .collect();
+    drop(r);
+    assert_eq!(want.iter().map(Vec::len).collect::<Vec<_>>(), [21, 4, 41, 0]);
+    for ((lo, hi), want) in bounds.iter().zip(&want) {
+        assert_eq!(&lent(e, &c, *lo, *hi).unwrap(), want);
+    }
+
+    // Break: its value comes back and no later row is lent.
+    let r = e.begin_read().unwrap();
+    let mut seen = 0;
+    let stop = c
+        .for_each(&r, &("a", ""), &("c", ""), |(_, id), _| {
+            seen += 1;
+            if seen == 3 {
+                ControlFlow::Break(id.into_owned())
+            } else {
+                ControlFlow::Continue(())
+            }
+        })
+        .unwrap();
+    assert_eq!(stop, ControlFlow::Break(want[2][2].0 .1.clone()));
+    assert_eq!(seen, 3);
+    drop(r);
+
+    // A write transaction lends its own uncommitted rows.
+    let mut w = e.begin_write(Durability::Immediate).unwrap();
+    c.put(&mut w, &own("z", "new"), &"row".to_string()).unwrap();
+    let got = c.for_each(&w, &("z", ""), &("zz", ""), |(_, id), doc| ControlFlow::Break(format!("{id}={doc}")));
+    assert_eq!(got.unwrap(), ControlFlow::Break("new=row".to_string()));
+}
+
+/// `for_each` refuses what `range` refuses, with the same error, and a stop
+/// before the bad row never reaches it.
+fn for_each_refuses_what_range_refuses(e: &impl KvEngine) {
+    let c: Collection<(String, String), String> = Collection::open_or_create(e, warm(), "docs", 1).unwrap();
+    // The same rows through a byte-string type: it can store what is not UTF-8.
+    let raw: Collection<(String, String), Bytes> = Collection::open(e, warm(), "docs", 1).unwrap();
+    let key = |t: &str, id: &str| (t.to_string(), id.to_string());
+    {
+        let mut w = e.begin_write(Durability::Immediate).unwrap();
+        for id in ["1", "2", "3"] {
+            c.put(&mut w, &key("tampered", id), &"v".to_string()).unwrap();
+        }
+        let two = key("tampered", "2").encode();
+        let mut sealed = w.get_raw(c.name(), &two).unwrap().unwrap();
+        *sealed.last_mut().unwrap() ^= 1;
+        w.put_raw(c.name(), &two, &sealed).unwrap();
+        raw.put(&mut w, &key("text", "1"), &Bytes(vec![b'a', 0xff])).unwrap();
+        w.commit().unwrap();
+    }
+    for t in ["tampered", "text"] {
+        let r = e.begin_read().unwrap();
+        let want = c.range(&r, &key(t, ""), &key(t, "9")).unwrap_err().to_string();
+        drop(r);
+        assert_eq!(lent(e, &c, (t, ""), (t, "9")).unwrap_err(), want);
+    }
+    let r = e.begin_read().unwrap();
+    let first = c.for_each(&r, &("tampered", ""), &("tampered", "9"), |(_, id), _| {
+        ControlFlow::Break(id.into_owned())
+    });
+    assert_eq!(first.unwrap(), ControlFlow::Break("1".to_string()));
+
+    // A cold vault refuses a row, and an empty range needs no vault.
+    let cold: Collection<(String, String), String> =
+        Collection::open(e, Arc::new(StaticKeyProvider::cold()), "docs", 1).unwrap();
+    let all = |t: &str| cold.for_each(&r, &(t, ""), &(t, "9"), |_, _| ControlFlow::<()>::Continue(()));
+    assert!(matches!(all("text").unwrap_err(), StoreError::Cold));
+    assert!(all("absent").unwrap().is_continue());
+}
+
 // ─── run every scenario against both engines ─────────────────────────────────
 
 macro_rules! engine_suite {
@@ -197,6 +312,8 @@ engine_suite!(
         reserved_name_is_rejected,
         encrypted_range_round_trips,
         bytes_get_with_lends_the_value,
+        for_each_lends_what_range_returns,
+        for_each_refuses_what_range_refuses,
     ]
 );
 
@@ -217,5 +334,7 @@ engine_suite!(
         reserved_name_is_rejected,
         encrypted_range_round_trips,
         bytes_get_with_lends_the_value,
+        for_each_lends_what_range_returns,
+        for_each_refuses_what_range_refuses,
     ]
 );

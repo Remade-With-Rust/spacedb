@@ -575,6 +575,27 @@ impl CrdtDoc {
             .collect()
     }
 
+    /// Visit the registers whose field starts with `prefix`, lending each field and its
+    /// stored JSON text: the fields of [`register_keys`](Self::register_keys), in the same
+    /// order, in one transaction and without a copy or a second lookup of each. `f` must
+    /// not use this document.
+    pub fn for_each_register(&self, prefix: &str, mut f: impl FnMut(&str, &str)) {
+        let txn = self.doc.transact();
+        for (field, out) in self.fields.iter(&txn) {
+            if field.starts_with(prefix) && !field.starts_with(SEP) {
+                with_text(out, &txn, |text| f(field, text));
+            }
+        }
+    }
+
+    /// Lend the stored JSON text of one register to `f`, or `None` if it was never set.
+    /// `f` must not use this document.
+    pub fn with_register<R>(&self, field: &str, f: impl FnOnce(&str) -> R) -> Option<R> {
+        let txn = self.doc.transact();
+        let out = self.fields.get(&txn, field)?;
+        Some(with_text(out, &txn, f))
+    }
+
     /// Clear a register field (remove it from the root map).
     pub fn remove_register(&self, field: &str) {
         let mut txn = self.doc.transact_mut();
@@ -1213,6 +1234,40 @@ fn missing_ops(peer: &StateVector, mine: &StateVector) -> usize {
         }
     }
     missing
+}
+
+#[cfg(test)]
+mod register_walk_tests {
+    use super::CrdtDoc;
+
+    /// The walk visits what listing the fields and reading each one gives, in that order.
+    #[test]
+    fn the_walk_is_the_listing_and_the_reads() {
+        let doc = CrdtDoc::new(3);
+        for i in 0..40 {
+            doc.set_register(&format!("c:a:{i}"), &vec![i as u8; i]).unwrap();
+            doc.set_register(&format!("c:ab:{i}"), &format!("text \"{i}\"")).unwrap();
+        }
+        doc.set_register("c:a:0", &Vec::<u8>::new()).unwrap();
+        doc.remove_register("c:a:7");
+        doc.increment("c:a:", 5);
+        doc.increment("visits", 5);
+        for prefix in ["", "c:a:", "c:ab:", "c:a", "c:none:", "\u{1}c"] {
+            let mut want = Vec::new();
+            for field in doc.register_keys().into_iter().filter(|k| k.starts_with(prefix)) {
+                let value: serde_json::Value = doc.get_register(&field).unwrap().unwrap();
+                assert_eq!(doc.with_register(&field, |text| serde_json::from_str::<serde_json::Value>(text).unwrap()), Some(value.clone()));
+                want.push((field, value));
+            }
+            let mut got = Vec::new();
+            doc.for_each_register(prefix, |field, text| {
+                got.push((field.to_string(), serde_json::from_str::<serde_json::Value>(text).unwrap()));
+            });
+            assert_eq!(got, want, "{prefix:?}");
+        }
+        assert_eq!(doc.with_register("c:a:7", str::len), None, "a removed register");
+        assert_eq!(doc.with_register("c:none", str::len), None);
+    }
 }
 
 #[cfg(test)]

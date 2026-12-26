@@ -41,6 +41,7 @@
 //! Each encoding is also a **bijection** — [`KeyDecode`] reverses it via a cursor
 //! so composite keys can be taken apart in the same order they were built.
 
+use std::borrow::Cow;
 use std::fmt;
 
 use serde::de::{DeserializeOwned, SeqAccess, Visitor};
@@ -253,6 +254,18 @@ fn decode_bytes_escaped(buf: &mut &[u8]) -> StoreResult<Vec<u8>> {
     }
 }
 
+/// [`decode_bytes_escaped`] without the copy when the content holds no NUL.
+fn lend_bytes_escaped<'a>(buf: &mut &'a [u8]) -> StoreResult<Cow<'a, [u8]>> {
+    let data: &'a [u8] = *buf;
+    if let Some(end) = data.iter().position(|&b| b == ESC) {
+        if data.get(end + 1) == Some(&ESC_TERM) {
+            *buf = &data[end + 2..];
+            return Ok(Cow::Borrowed(&data[..end]));
+        }
+    }
+    decode_bytes_escaped(buf).map(Cow::Owned)
+}
+
 #[cold]
 fn trailing_bytes(n: usize) -> StoreError {
     StoreError::key_decode(format!("{n} trailing byte(s) after key"))
@@ -367,10 +380,200 @@ impl<A: KeyDecode, B: KeyDecode, C: KeyDecode> KeyDecode for (A, B, C) {
     }
 }
 
+// ─── Lending keys ────────────────────────────────────────────────────────────
+
+/// [`KeyDecode`] without the copies: the decoded key borrows from its encoded
+/// bytes. Accepts and refuses exactly what [`KeyDecode`] does, with the same
+/// errors.
+///
+/// A `String` lends a [`Cow<str>`](Cow): borrowed, unless the key contains a NUL
+/// (the one byte the encoding escapes), which has to be unescaped into a copy.
+pub trait KeyLend {
+    /// The key as lent from bytes that live for `'a`.
+    type Ref<'a>;
+
+    /// Decode from the front of `buf`, advancing `buf` past the consumed bytes.
+    fn lend_from<'a>(buf: &mut &'a [u8]) -> StoreResult<Self::Ref<'a>>;
+
+    /// Decode a key that occupies the **entire** slice; errors if trailing
+    /// bytes remain.
+    fn lend<'a>(bytes: &'a [u8]) -> StoreResult<Self::Ref<'a>> {
+        let mut cur = bytes;
+        let key = Self::lend_from(&mut cur)?;
+        if !cur.is_empty() {
+            return Err(trailing_bytes(cur.len()));
+        }
+        Ok(key)
+    }
+}
+
+impl KeyLend for u64 {
+    type Ref<'a> = u64;
+
+    fn lend_from<'a>(buf: &mut &'a [u8]) -> StoreResult<u64> {
+        u64::decode_from(buf)
+    }
+}
+
+impl KeyLend for i64 {
+    type Ref<'a> = i64;
+
+    fn lend_from<'a>(buf: &mut &'a [u8]) -> StoreResult<i64> {
+        i64::decode_from(buf)
+    }
+}
+
+impl KeyLend for String {
+    type Ref<'a> = Cow<'a, str>;
+
+    fn lend_from<'a>(buf: &mut &'a [u8]) -> StoreResult<Cow<'a, str>> {
+        match lend_bytes_escaped(buf)? {
+            Cow::Borrowed(bytes) => std::str::from_utf8(bytes)
+                .map(Cow::Borrowed)
+                .map_err(|e| StoreError::key_decode(format!("key not utf-8: {e}"))),
+            Cow::Owned(bytes) => String::from_utf8(bytes)
+                .map(Cow::Owned)
+                .map_err(|e| StoreError::key_decode(format!("key not utf-8: {e}"))),
+        }
+    }
+}
+
+impl<A: KeyLend, B: KeyLend> KeyLend for (A, B) {
+    type Ref<'a> = (A::Ref<'a>, B::Ref<'a>);
+
+    fn lend_from<'a>(buf: &mut &'a [u8]) -> StoreResult<Self::Ref<'a>> {
+        let a = A::lend_from(buf)?;
+        let b = B::lend_from(buf)?;
+        Ok((a, b))
+    }
+}
+
+impl<A: KeyLend, B: KeyLend, C: KeyLend> KeyLend for (A, B, C) {
+    type Ref<'a> = (A::Ref<'a>, B::Ref<'a>, C::Ref<'a>);
+
+    fn lend_from<'a>(buf: &mut &'a [u8]) -> StoreResult<Self::Ref<'a>> {
+        let a = A::lend_from(buf)?;
+        let b = B::lend_from(buf)?;
+        let c = C::lend_from(buf)?;
+        Ok((a, b, c))
+    }
+}
+
+// ─── Prefix scans ────────────────────────────────────────────────────────────
+
+/// The exclusive upper bound of a scan over every byte key that starts with
+/// `prefix`: the smallest byte string greater than all of them. `None` when no
+/// bound exists (an empty prefix, or one of `0xff` bytes only): such a scan runs
+/// to the end of the table.
+///
+/// For raw engine keys. A `String` key is stored escaped and terminated, so
+/// bound a typed scan with [`str_prefix_successor`] instead.
+pub fn prefix_successor(prefix: &[u8]) -> Option<Vec<u8>> {
+    let last = prefix.iter().rposition(|&b| b != 0xff)?;
+    let mut hi = prefix[..=last].to_vec();
+    hi[last] += 1;
+    Some(hi)
+}
+
+/// [`prefix_successor`] for `String` keys: the smallest string greater than
+/// every string that starts with `prefix`, so `[prefix, successor)` holds those
+/// strings and nothing else. `None` when no bound exists (an empty prefix, or
+/// one of `U+10FFFF` only).
+pub fn str_prefix_successor(prefix: &str) -> Option<String> {
+    // UTF-8 byte order is code-point order, so the last character that has a
+    // successor is stepped and what follows it is dropped.
+    for (at, c) in prefix.char_indices().rev() {
+        let next = match c {
+            char::MAX => continue,
+            '\u{D7FF}' => '\u{E000}', // the surrogates between are not characters
+            c => char::from_u32(c as u32 + 1)?,
+        };
+        let mut hi = prefix[..at].to_string();
+        hi.push(next);
+        return Some(hi);
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    /// Lending accepts, refuses and returns what decoding does.
+    fn assert_lends_like_decode(bytes: &[u8]) {
+        type Pair = (String, String);
+        type Triple = (u64, String, i64);
+        fn text<T>(r: StoreResult<T>) -> Result<T, String> {
+            r.map_err(|e| e.to_string())
+        }
+        assert_eq!(
+            text(String::lend(bytes)).map(Cow::into_owned),
+            text(String::decode(bytes)),
+        );
+        assert_eq!(text(u64::lend(bytes)), text(u64::decode(bytes)));
+        assert_eq!(text(i64::lend(bytes)), text(i64::decode(bytes)));
+        assert_eq!(
+            text(Pair::lend(bytes)).map(|(a, b)| (a.into_owned(), b.into_owned())),
+            text(Pair::decode(bytes)),
+        );
+        assert_eq!(
+            text(Triple::lend(bytes)).map(|(a, b, c)| (a, b.into_owned(), c)),
+            text(Triple::decode(bytes)),
+        );
+    }
+
+    #[test]
+    fn a_lent_key_is_borrowed_unless_it_holds_a_nul() {
+        let plain = "node/7".to_string().encode();
+        assert!(matches!(String::lend(&plain).unwrap(), Cow::Borrowed("node/7")));
+        let nul = "a\0b".to_string().encode();
+        assert!(matches!(String::lend(&nul).unwrap(), Cow::Owned(s) if s == "a\0b"));
+    }
+
+    #[test]
+    fn malformed_keys_are_refused_alike() {
+        for bytes in [
+            &b""[..],
+            b"abc",
+            b"abc\0",
+            b"abc\0\0",
+            b"abc\0\0x",
+            b"abc\0\x02",
+            b"a\0\x01b",
+            b"a\0\x01b\0\0",
+            b"\xff\0\0",
+            b"\xff\0\x01\0\0",
+            b"a\0\0\xc3\0\0",
+        ] {
+            assert_lends_like_decode(bytes);
+        }
+    }
+
+    #[test]
+    fn a_byte_prefix_ends_at_its_successor() {
+        assert_eq!(prefix_successor(b""), None);
+        assert_eq!(prefix_successor(b"\xff"), None);
+        assert_eq!(prefix_successor(b"\xff\xff\xff"), None);
+        assert_eq!(prefix_successor(b"a"), Some(b"b".to_vec()));
+        assert_eq!(prefix_successor(b"db-1/"), Some(b"db-10".to_vec()));
+        assert_eq!(prefix_successor(b"a\xff\xff"), Some(b"b".to_vec()));
+        assert_eq!(prefix_successor(b"\x00"), Some(b"\x01".to_vec()));
+        assert_eq!(prefix_successor(b"\xfe"), Some(b"\xff".to_vec()));
+    }
+
+    #[test]
+    fn a_string_prefix_ends_at_its_successor() {
+        assert_eq!(str_prefix_successor(""), None);
+        assert_eq!(str_prefix_successor("\u{10FFFF}\u{10FFFF}"), None);
+        assert_eq!(str_prefix_successor("db-1/").as_deref(), Some("db-10"));
+        assert_eq!(str_prefix_successor("a\n").as_deref(), Some("a\u{b}"));
+        assert_eq!(str_prefix_successor("a\u{7f}").as_deref(), Some("a\u{80}"));
+        assert_eq!(str_prefix_successor("\u{bf}").as_deref(), Some("\u{c0}"));
+        assert_eq!(str_prefix_successor("\u{D7FF}").as_deref(), Some("\u{E000}"));
+        assert_eq!(str_prefix_successor("a\u{10FFFF}").as_deref(), Some("b"));
+        assert_eq!(str_prefix_successor("a\0").as_deref(), Some("a\u{1}"));
+    }
 
     // --- value codec ---
 
@@ -512,6 +715,45 @@ mod tests {
     }
 
     proptest! {
+        #[test]
+        fn lending_matches_decoding(
+            raw in proptest::collection::vec(prop_oneof![Just(0u8), Just(1u8), any::<u8>()], 0..24),
+            a in any::<String>(),
+            b in any::<String>(),
+        ) {
+            assert_lends_like_decode(&raw);
+            assert_lends_like_decode(&(a, b).encode());
+        }
+
+        #[test]
+        fn a_byte_successor_splits_prefixed_keys_from_the_rest(
+            prefix in proptest::collection::vec(prop_oneof![Just(0xffu8), any::<u8>()], 0..5),
+            key in proptest::collection::vec(prop_oneof![Just(0xffu8), any::<u8>()], 0..8),
+        ) {
+            let mut inside = prefix.clone();
+            inside.extend_from_slice(&key);
+            for k in [&inside, &key] {
+                let within = *k >= prefix && prefix_successor(&prefix).is_none_or(|hi| *k < hi);
+                prop_assert_eq!(within, k.starts_with(&prefix));
+            }
+        }
+
+        #[test]
+        fn a_string_successor_splits_prefixed_keys_from_the_rest(
+            prefix in "[a-b\u{7f}\u{D7FF}\u{10FFFF}]{0,3}",
+            key in "[a-c\u{7f}\u{80}\u{D7FF}\u{E000}\u{10FFFF}]{0,5}",
+        ) {
+            let hi = str_prefix_successor(&prefix);
+            for k in [format!("{prefix}{key}"), key] {
+                let within = k >= prefix && hi.as_ref().is_none_or(|hi| k < *hi);
+                prop_assert_eq!(within, k.starts_with(&prefix));
+                // The stored encoding keeps the order, so the scan agrees.
+                let stored = k.encode() >= prefix.encode()
+                    && hi.as_ref().is_none_or(|hi| k.encode() < hi.encode());
+                prop_assert_eq!(stored, within);
+            }
+        }
+
         #[test]
         fn u64_round_trips(x in any::<u64>()) {
             prop_assert_eq!(u64::decode(&x.encode()).unwrap(), x);
