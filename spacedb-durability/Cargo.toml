@@ -1,6 +1,6 @@
 [package]
 name = "spacedb-durability"
-version = "0.8.1"
+version = "0.8.2"
 edition = "2021"
 rust-version = "1.95"
 readme = "README.md"
@@ -31,7 +31,7 @@ blake3 = "1"
 
 # Manifest (de)serialization.
 serde = { version = "1", features = ["derive"] }
-postcard = { version = "1", features = ["use-std"] }
+postcard = { version = "1", default-features = false, features = ["use-std"] }
 
 # Typed errors.
 thiserror = "1"

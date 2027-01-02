@@ -79,6 +79,27 @@ Depends on **no** MATA crate. MATA-specific capability (vault key, identity,
 mesh replication, settlement) enters only through seams this crate defines. The
 dependency arrow is MATA → SpaceDB, never the reverse.
 
+## 0.8.2
+
+- **Changed default:** `RedbEngine::open` keeps at most 32 MiB of pages in memory for
+  each open file. It was redb's own 1 GiB. For the old behaviour use
+  `RedbEngine::open_with_cache(path, 1 << 30)`. The file format is unchanged, and a
+  file opens with any limit. `RedbEngine::from_db` keeps the setting of the
+  `Database` it is given.
+
+  Measured with 150 MB of rows in random order (Linux, file already in the system's
+  file cache, median of 4):
+
+  | | 1 GiB | 32 MiB |
+  |---|---|---|
+  | one large write | 3.35 s, 111 MiB peak | 4.18 s, 8 MiB peak |
+  | full read, then every key | 0.75 s, 207 MiB peak | 1.09 s, 33 MiB peak |
+
+  Replacing all rows showed no difference above the noise. Not measured with a cold
+  disk, where the difference may be larger.
+- `postcard` is taken without its default features, so this crate no longer brings in
+  `heapless` 0.7 and its security advisories. Encoded bytes are unchanged.
+
 ## Added in 0.8.1
 
 - `Collection::<K, String>::for_each` visits a range and lends each row's key and

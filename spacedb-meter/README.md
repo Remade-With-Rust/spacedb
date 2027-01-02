@@ -89,6 +89,11 @@ pub trait Settlement {
 Depends on `serde` / `postcard` / `thiserror` only — no `spacedb-*` and no
 `mata-*` crates.
 
+## 0.8.1
+
+`postcard` is taken without its default features, so this crate no longer brings in
+`heapless` 0.7 and its security advisories. Encoded bytes are unchanged.
+
 ## Performance (0.7.2)
 
 Measured on exact instruction counts (callgrind) with deterministic drivers
