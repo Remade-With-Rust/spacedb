@@ -23,7 +23,7 @@ members = [
 spacedb-store = { path = "spacedb-store", version = "0.8.1" }
 spacedb-crdt = { path = "spacedb-crdt", version = "0.8.1" }
 spacedb-replica = { path = "spacedb-replica", version = "0.8.0" }
-spacedb-durability = { path = "spacedb-durability", version = "0.8.0" }
+spacedb-durability = { path = "spacedb-durability", version = "0.8.1" }
 spacedb-access = { path = "spacedb-access", version = "0.8.0" }
 spacedb-query = { path = "spacedb-query", version = "0.8.0" }
 spacedb-vector = { path = "spacedb-vector", version = "0.8.0" }

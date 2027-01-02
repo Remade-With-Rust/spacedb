@@ -73,7 +73,13 @@ reveals nothing at all.
 
 ## Open-core boundary
 
-Depends on `reed-solomon-erasure`, `blake3`, `serde`/`postcard` — no MATA crate.
+Depends on `rusty_erasure`, `blake3`, `serde`/`postcard` — no MATA crate.
+
+## 0.8.1
+
+Requires `rusty_erasure` 0.4.6, which fixes two bugs in 0.4.5. This crate did not
+trigger either one. Shards and manifests keep the same bytes, so 0.8.0 and 0.8.1
+read each other's data.
 
 ## Performance (0.7.0)
 

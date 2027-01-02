@@ -35,15 +35,56 @@ pub struct RedbEngine {
 }
 
 impl RedbEngine {
-    /// Open (creating if absent) the redb database at `path`.
+    /// The most memory [`open`](Self::open) lets redb keep pages in: 32 MiB for each open file.
+    pub const DEFAULT_CACHE_BYTES: usize = 32 * 1024 * 1024;
+
+    /// Open (creating if absent) the redb database at `path`, with at most
+    /// [`DEFAULT_CACHE_BYTES`](Self::DEFAULT_CACHE_BYTES) of cached pages.
+    ///
+    /// redb on its own takes 1 GiB, more than many small servers have: a service that reads
+    /// through a large table then grows until it is stopped. What the limit costs and saves,
+    /// with 150 MB of rows in no order (`examples/cache_limit.rs`, Linux, files in the system's
+    /// own file cache, median of 4 runs for each limit, taken in turn):
+    ///
+    /// | | 1 GiB | 32 MiB |
+    /// |---|---|---|
+    /// | write all rows, one transaction | 3.35 s, 111 MiB peak | 4.18 s, 8 MiB peak |
+    /// | read all rows, then each by key | 0.75 s, 207 MiB peak | 1.09 s, 33 MiB peak |
+    ///
+    /// Replacing all rows in one transaction showed no difference above the noise (262 and
+    /// 41 MiB peak). A program that needs the speed more than the memory uses
+    /// [`open_with_cache`](Self::open_with_cache).
     pub fn open(path: impl AsRef<Path>) -> StoreResult<Self> {
-        let db = Database::create(path).map_err(StoreError::engine)?;
+        Self::open_with_cache(path, Self::DEFAULT_CACHE_BYTES)
+    }
+
+    /// [`open`](Self::open) with another limit, for a program that has the memory and large data.
+    ///
+    /// redb gives nine tenths of `cache_bytes` to pages it has read and one tenth to pages a
+    /// write transaction has changed. A transaction may be larger than that: its pages then go
+    /// to the file before the commit, which stays atomic. The limit is not part of the file, so
+    /// a file can be opened with a different one each time.
+    pub fn open_with_cache(path: impl AsRef<Path>, cache_bytes: usize) -> StoreResult<Self> {
+        let db = Database::builder().set_cache_size(cache_bytes).create(path).map_err(StoreError::engine)?;
         Ok(Self { db })
     }
 
     /// Wrap an already-opened redb database.
     pub fn from_db(db: Database) -> Self {
         Self { db }
+    }
+
+    /// Leave the file so that it opens at once even if this process is killed
+    /// (redb's quick repair). Without it a file that was not closed is read from
+    /// end to end when it is opened again: minutes for some gigabytes.
+    ///
+    /// It holds until the next commit, and costs a commit that writes the
+    /// free-page maps, up to a megabyte however small the store is. So: once
+    /// after a burst of writes, not after each.
+    pub fn settle(&self) -> StoreResult<()> {
+        let mut txn = self.db.begin_write().map_err(StoreError::engine)?;
+        txn.set_quick_repair(true);
+        txn.commit().map_err(StoreError::engine)
     }
 }
 
